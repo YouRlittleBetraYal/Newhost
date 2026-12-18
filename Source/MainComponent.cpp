@@ -361,34 +361,49 @@ private:
 //==============================================================================
 // Settings
 //==============================================================================
-class SettingsComponent : public Component
+class SettingsContent : public Component
 {
 public:
-    explicit SettingsComponent (AudioEngine& e)
-        : engine (e),
-          deviceSelector (e.getDeviceManager(), 0, 2, 0, 2, false, false, true, false)
-    {
-        addAndMakeVisible (deviceSelector);
+    std::function<void()> onHeightChanged;
 
+    explicit SettingsContent (AudioEngine& e)
+        : engine (e),
+          inputSelector (e.getDeviceManager(), 0, 2, 0, 2, false, false, true, false),
+          outputSelector (e.getOutputDeviceManager(), 0, 0, 0, 2, false, false, true, false)
+    {
         auto& settings = engine.getSettings();
+
+        auto saveToggle = [this] (const char* key, ToggleButton& button)
+        {
+            engine.getSettings().setValue (key, button.getToggleState());
+            engine.getSettings().saveIfNeeded();
+        };
+
         closeToTray.setToggleState (settings.getBoolValue ("closeToTray", defaultCloseToTray()), dontSendNotification);
         startMinimised.setToggleState (settings.getBoolValue ("startMinimised", false), dontSendNotification);
+        externalOutput.setToggleState (engine.isExternalOutputEnabled(), dontSendNotification);
+        monitorMain.setToggleState (engine.isMonitoringMainOutput(), dontSendNotification);
 
-        closeToTray.onClick = [this]
+        closeToTray.onClick    = [=] { saveToggle ("closeToTray", closeToTray); };
+        startMinimised.onClick = [=] { saveToggle ("startMinimised", startMinimised); };
+
+        externalOutput.onClick = [this]
         {
-            engine.getSettings().setValue ("closeToTray", closeToTray.getToggleState());
-            engine.getSettings().saveIfNeeded();
-        };
-        startMinimised.onClick = [this]
-        {
-            engine.getSettings().setValue ("startMinimised", startMinimised.getToggleState());
-            engine.getSettings().saveIfNeeded();
+            engine.setExternalOutputEnabled (externalOutput.getToggleState());
+            resized();
+            if (onHeightChanged) onHeightChanged();
         };
 
-        addAndMakeVisible (closeToTray);
-        addAndMakeVisible (startMinimised);
+        monitorMain.onClick = [this] { engine.setMonitorMainOutput (monitorMain.getToggleState()); };
 
-        setSize (540, 500);
+        externalOutput.setTooltip ("Sends the processed audio to another device, for example VB-Cable, "
+                                   "instead of back to the outputs of the sound card you record from");
+
+        for (auto* c : std::initializer_list<Component*> { &inputSelector, &outputSelector, &closeToTray,
+                                                           &startMinimised, &externalOutput, &monitorMain })
+            addAndMakeVisible (c);
+
+        resized();
     }
 
     static bool defaultCloseToTray()
@@ -400,39 +415,118 @@ public:
        #endif
     }
 
+    int getRequiredHeight() const noexcept { return requiredHeight; }
+
     void paint (Graphics& g) override
     {
-        g.fillAll (C::background);
-
         g.setColour (C::textFaint);
         g.setFont (Theme::font (11.5f, true));
-        g.drawText ("AUDIO DEVICE", 24, 16, 300, 20, Justification::centredLeft);
-        g.drawText ("BEHAVIOUR", 24, behaviourTop, 300, 20, Justification::centredLeft);
+        g.drawText ("INPUT AUDIO DEVICE", 24, inputHeaderY, 300, 20, Justification::centredLeft);
+        g.drawText ("OUTPUT", 24, outputHeaderY, 300, 20, Justification::centredLeft);
+        g.drawText ("BEHAVIOUR", 24, behaviourHeaderY, 300, 20, Justification::centredLeft);
 
         g.setColour (C::border);
-        g.fillRect (24, behaviourTop - 10, getWidth() - 48, 1);
+        g.fillRect (24, outputHeaderY - 10, getWidth() - 48, 1);
+        g.fillRect (24, behaviourHeaderY - 10, getWidth() - 48, 1);
+
+        if (externalOutput.getToggleState())
+        {
+            g.setColour (C::textDim);
+            g.setFont (Theme::font (12.5f));
+            g.drawFittedText ("Choose the device the processed audio is sent to (for example \"CABLE Input\" of VB-Cable). "
+                              "Use a different driver type than ASIO here, such as Windows Audio.",
+                              captionBounds, Justification::topLeft, 3);
+        }
     }
 
     void resized() override
     {
-        auto area = getLocalBounds().reduced (12, 0);
-        area.removeFromTop (40);
+        const auto x = 12, w = getWidth() - 24;
+        auto y = 16;
 
-        auto bottom = area.removeFromBottom (116);
-        behaviourTop = bottom.getY() + 10;
-        bottom.removeFromTop (36);
-        closeToTray.setBounds (bottom.removeFromTop (30).withTrimmedLeft (12));
-        startMinimised.setBounds (bottom.removeFromTop (30).withTrimmedLeft (12));
+        inputHeaderY = y;
+        y += 26;
+        inputSelector.setBounds (x, y, w, 300);
+        y += 300 + 22;
 
-        deviceSelector.setBounds (area);
+        outputHeaderY = y;
+        y += 30;
+        externalOutput.setBounds (x + 12, y, w - 12, 30);
+        y += 34;
+
+        const auto on = externalOutput.getToggleState();
+        outputSelector.setVisible (on);
+        monitorMain.setVisible (on);
+
+        if (on)
+        {
+            captionBounds = { x + 12, y, w - 12, 50 };
+            y += 54;
+            outputSelector.setBounds (x, y, w, 230);
+            y += 230 + 4;
+            monitorMain.setBounds (x + 12, y, w - 12, 30);
+            y += 34;
+        }
+        else
+        {
+            captionBounds = {};
+        }
+
+        y += 14;
+        behaviourHeaderY = y;
+        y += 30;
+        closeToTray.setBounds (x + 12, y, w - 12, 30);
+        y += 32;
+        startMinimised.setBounds (x + 12, y, w - 12, 30);
+        y += 40;
+
+        requiredHeight = y;
+        repaint();
     }
 
 private:
     AudioEngine& engine;
-    AudioDeviceSelectorComponent deviceSelector;
+    AudioDeviceSelectorComponent inputSelector, outputSelector;
+    ToggleButton externalOutput { "Send audio to a separate output device (e.g. a virtual cable)" };
+    ToggleButton monitorMain { "Also play on the outputs of the input sound card" };
     ToggleButton closeToTray { "Keep running in the tray when the window is closed" };
     ToggleButton startMinimised { "Start hidden in the tray" };
-    int behaviourTop = 0;
+    Rectangle<int> captionBounds;
+    int inputHeaderY = 0, outputHeaderY = 0, behaviourHeaderY = 0, requiredHeight = 600;
+};
+
+class SettingsComponent : public Component
+{
+public:
+    explicit SettingsComponent (AudioEngine& e) : content (e)
+    {
+        viewport.setViewedComponent (&content, false);
+        viewport.setScrollBarsShown (true, false);
+        viewport.setScrollBarThickness (8);
+        addAndMakeVisible (viewport);
+
+        content.onHeightChanged = [this] { layoutContent(); };
+        setSize (560, 640);
+    }
+
+    void paint (Graphics& g) override { g.fillAll (C::background); }
+
+    void resized() override
+    {
+        viewport.setBounds (getLocalBounds());
+        layoutContent();
+    }
+
+private:
+    void layoutContent()
+    {
+        const auto width = viewport.getMaximumVisibleWidth();
+        content.setSize (width, 10);        // lets resized() lay out for this width
+        content.setSize (width, content.getRequiredHeight());
+    }
+
+    SettingsContent content;
+    Viewport viewport;
 };
 
 //==============================================================================
@@ -474,6 +568,11 @@ MainComponent::MainComponent (AudioEngine& e) : engine (e)
         addButtons[c].setColour (TextButton::textColourOffId, juce::Colours::white);
         addButtons[c].onClick = [this, c] { showAddPluginMenu (c); };
         addAndMakeVisible (addButtons[c]);
+
+        columnInMeters[c].setLabel ("IN");
+        columnOutMeters[c].setLabel ("OUT");
+        addAndMakeVisible (columnInMeters[c]);
+        addAndMakeVisible (columnOutMeters[c]);
     }
 
     masterButton.setFilledWhenOn (true);
@@ -546,12 +645,16 @@ void MainComponent::updateModeControls()
     dualModeButton.setToggleState (dual, dontSendNotification);
     outputModeBox.setSelectedId (engine.getOutputMode() == OutputMode::merged ? 2 : 1, dontSendNotification);
     outputModeBox.setVisible (dual);
+    inputMeter.setVisible (! dual);
+    outputMeter.setVisible (! dual);
 
     for (int c = 0; c < AudioEngine::numChains; ++c)
     {
         const auto active = c < engine.getNumActiveChains();
         chainViewports[c].setVisible (active);
         addButtons[c].setVisible (active);
+        columnInMeters[c].setVisible (dual && active);
+        columnOutMeters[c].setVisible (dual && active);
         addButtons[c].setButtonText (dual ? (c == 0 ? "Add plugin to A" : "Add plugin to B") : "Add plugin");
     }
 }
@@ -578,12 +681,24 @@ void MainComponent::paint (Graphics& g)
     g.setFont (Theme::font (12.5f));
     g.drawText (statusText, statusArea, Justification::centredLeft, true);
 
-    // Meter panel
-    auto meters = inputMeter.getBounds().getUnion (outputMeter.getBounds()).expanded (14, 10).toFloat();
-    g.setColour (C::surface);
-    g.fillRoundedRectangle (meters, Theme::radius);
-    g.setColour (C::border);
-    g.drawRoundedRectangle (meters.reduced (0.5f), Theme::radius, 1.0f);
+    // Meter panels: one for the stereo signal, or one per channel in dual-mono mode
+    const auto drawPanel = [&g] (Rectangle<float> panel)
+    {
+        g.setColour (C::surface);
+        g.fillRoundedRectangle (panel, Theme::radius);
+        g.setColour (C::border);
+        g.drawRoundedRectangle (panel.reduced (0.5f), Theme::radius, 1.0f);
+    };
+
+    if (engine.getRoutingMode() == RoutingMode::dualMono)
+    {
+        for (int c = 0; c < engine.getNumActiveChains(); ++c)
+            drawPanel (columnMeterBounds[c].toFloat());
+    }
+    else
+    {
+        drawPanel (inputMeter.getBounds().getUnion (outputMeter.getBounds()).expanded (14, 10).toFloat());
+    }
 
     // Column labels
     g.setFont (Theme::font (11.5f, true));
@@ -618,10 +733,13 @@ void MainComponent::resized()
     header.removeFromRight (8);
     masterButton.setBounds (header.removeFromRight (38));
 
-    area.removeFromTop (14);
-    auto meters = area.removeFromTop (58).reduced (14, 10);
-    inputMeter.setBounds (meters.removeFromTop (19));
-    outputMeter.setBounds (meters.removeFromBottom (19));
+    if (! dual)
+    {
+        area.removeFromTop (14);
+        auto meters = area.removeFromTop (58).reduced (14, 10);
+        inputMeter.setBounds (meters.removeFromTop (19));
+        outputMeter.setBounds (meters.removeFromBottom (19));
+    }
 
     // Mode row
     area.removeFromTop (12);
@@ -659,6 +777,16 @@ void MainComponent::resized()
         addButtons[c].setBounds (footer.withX (x).withWidth (columnW));
 
         auto column = area.withX (x).withWidth (columnW);
+
+        if (dual)
+        {
+            auto panel = column.removeFromTop (58);
+            columnMeterBounds[c] = panel;
+            auto inner = panel.reduced (14, 10);
+            columnInMeters[c].setBounds (inner.removeFromTop (19));
+            columnOutMeters[c].setBounds (inner.removeFromBottom (19));
+            column.removeFromTop (12);
+        }
         chainViewports[c].setBounds (column.withTrimmedRight (-10)); // room for the scrollbar
         chainLists[c]->setSize (column.getWidth() - (chainViewports[c].canScrollVertically() ? 2 : 0), column.getHeight());
         chainLists[c]->updateSize();
@@ -692,8 +820,19 @@ void MainComponent::changeListenerCallback (ChangeBroadcaster*)
 
 void MainComponent::timerCallback()
 {
-    inputMeter.pushPeak (engine.takeInputPeak());
-    outputMeter.pushPeak (engine.takeOutputPeak());
+    if (engine.getRoutingMode() == RoutingMode::dualMono)
+    {
+        for (int c = 0; c < AudioEngine::numChains; ++c)
+        {
+            columnInMeters[c].pushPeak (engine.takeInputPeak (c));
+            columnOutMeters[c].pushPeak (engine.takeOutputPeak (c));
+        }
+    }
+    else
+    {
+        inputMeter.pushPeak (engine.takeInputPeak (0));
+        outputMeter.pushPeak (engine.takeOutputPeak (0));
+    }
 }
 
 void MainComponent::refreshStatus()
@@ -717,6 +856,20 @@ void MainComponent::refreshStatus()
     statusText = engine.isMasterBypassed() ? String::fromUTF8 ("Bypassed  \xc2\xb7  ") : String();
     statusText << String (sr / 1000.0, std::fmod (sr, 1000.0) < 0.5 ? 0 : 1) << String::fromUTF8 (" kHz  \xc2\xb7  ")
                << bs << " smp (" << ms (bs) << ")";
+
+    if (engine.isExternalOutputEnabled())
+    {
+        const auto name = engine.getExternalOutputName();
+
+        if (name.isEmpty())
+        {
+            statusText = "Pick the output device (virtual cable) in settings";
+            statusIsWarning = true;
+            return;
+        }
+
+        statusText << String::fromUTF8 ("  \xc2\xb7  out: ") << name;
+    }
 
     if (const auto lat = engine.getChainLatencySamples(); lat > 0)
         statusText << String::fromUTF8 ("  \xc2\xb7  +") << ms (lat) << " plugins";
@@ -810,6 +963,6 @@ void MainComponent::showSettings()
     if (settingsWindow != nullptr)
     {
         settingsWindow->setTitleBarHeight (36);
-        settingsWindow->setResizeLimits (440, 460, 1200, 1200);
+        settingsWindow->setResizeLimits (480, 360, 1200, 1400);
     }
 }

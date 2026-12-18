@@ -1,6 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include "OutputBridge.h"
 
 /** One entry of an effect chain.
 
@@ -88,13 +89,25 @@ public:
     /** Number of chains that are currently in use (1 in stereo mode, 2 in dual-mono mode). */
     int getNumActiveChains() const noexcept                         { return getRoutingMode() == RoutingMode::dualMono ? 2 : 1; }
 
+    //==============================================================================
+    /** Optional second output device (e.g. a virtual cable). While enabled, the processed audio goes
+        there instead of the outputs of the input device. */
+    juce::AudioDeviceManager& getOutputDeviceManager() noexcept     { return outputManager; }
+    void setExternalOutputEnabled (bool);
+    bool isExternalOutputEnabled() const noexcept                   { return bridge.isActive(); }
+    juce::String getExternalOutputName() const;
+
+    /** When the external output is on, also play the result on the input device's outputs. */
+    void setMonitorMainOutput (bool);
+    bool isMonitoringMainOutput() const noexcept                    { return monitorMain.load(); }
+
     /** Called just before a slot's plugin instance is destroyed, so editors can be closed. */
     std::function<void (int uid)> onSlotWillBeRemoved;
 
     //==============================================================================
     /** Peak levels since the last call (0..1+), reset on read. */
-    float takeInputPeak() noexcept                                  { return inputPeak.exchange (0.0f); }
-    float takeOutputPeak() noexcept                                 { return outputPeak.exchange (0.0f); }
+    float takeInputPeak (int chain = 0) noexcept                    { return inputPeaks[juce::jlimit (0, numChains - 1, chain)].exchange (0.0f); }
+    float takeOutputPeak (int chain = 0) noexcept                   { return outputPeaks[juce::jlimit (0, numChains - 1, chain)].exchange (0.0f); }
 
     double getSampleRate() const noexcept                           { return currentSampleRate; }
     int getBlockSize() const noexcept                               { return currentBlockSize; }
@@ -138,6 +151,8 @@ private:
     //==============================================================================
     juce::PropertiesFile& settings;
     juce::AudioDeviceManager deviceManager;
+    OutputBridge bridge;                      // must outlive outputManager
+    juce::AudioDeviceManager outputManager;
     juce::AudioPluginFormatManager formatManager;
     juce::KnownPluginList knownPlugins;
 
@@ -152,7 +167,8 @@ private:
     std::atomic<bool> masterBypass { false };
     std::atomic<int> routingMode { (int) RoutingMode::stereo };
     std::atomic<int> outputMode { (int) OutputMode::separate };
-    std::atomic<float> inputPeak { 0.0f }, outputPeak { 0.0f };
+    std::atomic<bool> monitorMain { false };
+    std::atomic<float> inputPeaks[numChains] {}, outputPeaks[numChains] {};
     double currentSampleRate = 48000.0;
     int currentBlockSize = 512;
     int nextUid = 1;

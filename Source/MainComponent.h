@@ -11,7 +11,9 @@ class ChainList;
 class LevelMeter : public juce::Component
 {
 public:
+    LevelMeter() = default;
     explicit LevelMeter (juce::String labelText) : label (std::move (labelText)) {}
+    void setLabel (juce::String newLabel) { label = std::move (newLabel); repaint(); }
 
     void pushPeak (float linearPeak);
     void paint (juce::Graphics&) override;
@@ -69,6 +71,8 @@ private:
 
     RoutingMode shownMode = RoutingMode::stereo;
     juce::Rectangle<int> columnLabelBounds[AudioEngine::numChains];
+    juce::Rectangle<int> columnMeterBounds[AudioEngine::numChains];
+    LevelMeter columnInMeters[AudioEngine::numChains], columnOutMeters[AudioEngine::numChains];
 
     juce::Component::SafePointer<juce::DocumentWindow> pluginManagerWindow;
     juce::Component::SafePointer<juce::DialogWindow> settingsWindow;

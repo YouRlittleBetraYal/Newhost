@@ -8,6 +8,7 @@ namespace
     constexpr auto chainBKey       = "chainB";
     constexpr auto pluginListKey   = "pluginList";
     constexpr auto audioDeviceKey  = "audioDeviceState";
+    constexpr auto outputDeviceKey = "outputDeviceState";
     constexpr int ioChannels       = 2;
 
     bool tryLayout (AudioPluginInstance& p, const AudioChannelSet& set)
@@ -85,6 +86,14 @@ AudioEngine::AudioEngine (PropertiesFile& s) : settings (s)
     deviceManager.addAudioCallback (this);
     deviceManager.addChangeListener (this);
 
+    monitorMain = settings.getBoolValue ("monitorMainOutput", false);
+    outputManager.addAudioCallback (&bridge);
+    outputManager.addChangeListener (this);
+    bridge.setSourceFormat (currentSampleRate, currentBlockSize);
+
+    if (settings.getBoolValue ("externalOutput", false))
+        setExternalOutputEnabled (true);
+
     startTimer (60 * 1000); // periodic autosave of plugin parameters
 }
 
@@ -92,6 +101,10 @@ AudioEngine::~AudioEngine()
 {
     stopTimer();
     saveState();
+
+    outputManager.removeChangeListener (this);
+    outputManager.removeAudioCallback (&bridge);
+    outputManager.closeAudioDevice();
 
     deviceManager.removeChangeListener (this);
     deviceManager.removeAudioCallback (this);
@@ -325,6 +338,44 @@ void AudioEngine::setOutputMode (OutputMode newMode)
     sendChangeMessage();
 }
 
+void AudioEngine::setExternalOutputEnabled (bool shouldBeEnabled)
+{
+    settings.setValue ("externalOutput", shouldBeEnabled);
+    settings.saveIfNeeded();
+
+    if (shouldBeEnabled)
+    {
+        auto saved = settings.getXmlValue (outputDeviceKey);
+        outputManager.initialise (0, 2, saved.get(), false);   // nothing opens until a device was chosen
+        bridge.setActive (true);
+    }
+    else
+    {
+        bridge.setActive (false);
+        outputManager.closeAudioDevice();
+    }
+
+    sendChangeMessage();
+}
+
+String AudioEngine::getExternalOutputName() const
+{
+    if (! bridge.isActive())
+        return {};
+
+    if (auto* device = outputManager.getCurrentAudioDevice())
+        return device->getName();
+
+    return {};
+}
+
+void AudioEngine::setMonitorMainOutput (bool shouldMonitor)
+{
+    monitorMain = shouldMonitor;
+    settings.setValue ("monitorMainOutput", shouldMonitor);
+    settings.saveIfNeeded();
+}
+
 int AudioEngine::getChainLatencySamples() const
 {
     int worst = 0;
@@ -452,6 +503,7 @@ void AudioEngine::audioDeviceAboutToStart (AudioIODevice* device)
     workBuffer.setSize (maxChannels, currentBlockSize, false, false, true);
     resultBuffer.setSize (2, currentBlockSize, false, false, true);
     midiBuffer.ensureSize (256);
+    bridge.setSourceFormat (currentSampleRate, currentBlockSize);
 
     for (auto& c : chains)
         for (auto& s : c.audioSlots)
@@ -540,12 +592,12 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
                 workBuffer.clear (ch, 0, n);
         }
 
-        updatePeak (inputPeak, jmax (workBuffer.getMagnitude (0, 0, n), workBuffer.getMagnitude (1, 0, n)));
+        updatePeak (inputPeaks[0], jmax (workBuffer.getMagnitude (0, 0, n), workBuffer.getMagnitude (1, 0, n)));
 
         if (! bypassAll)
             runChain (chains[0].audioSlots, n);
 
-        updatePeak (outputPeak, jmax (workBuffer.getMagnitude (0, 0, n), workBuffer.getMagnitude (1, 0, n)));
+        updatePeak (outputPeaks[0], jmax (workBuffer.getMagnitude (0, 0, n), workBuffer.getMagnitude (1, 0, n)));
 
         result0 = workBuffer.getWritePointer (0);
         result1 = workBuffer.getWritePointer (1);
@@ -554,8 +606,6 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
     {
         // Dual mono: input 1 -> chain A, input 2 -> chain B. Each runs on its own, as a mono signal
         // (a plugin that only does stereo gets the signal on both sides and we fold it back to mono).
-        float inPeak = 0.0f;
-
         for (int c = 0; c < 2; ++c)
         {
             const auto* src = inputPtr (c);
@@ -568,7 +618,7 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
                     workBuffer.clear (ch, 0, n);
             }
 
-            inPeak = jmax (inPeak, workBuffer.getMagnitude (0, 0, n));
+            updatePeak (inputPeaks[c], workBuffer.getMagnitude (0, 0, n));
 
             if (! bypassAll)
                 runChain (chains[c].audioSlots, n);
@@ -579,9 +629,9 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
 
             for (int i = 0; i < n; ++i)
                 dest[i] = 0.5f * (l[i] + r[i]);
-        }
 
-        updatePeak (inputPeak, inPeak);
+            updatePeak (outputPeaks[c], resultBuffer.getMagnitude (c, 0, n));   // what this chain produced
+        }
 
         result0 = resultBuffer.getWritePointer (0);
         result1 = resultBuffer.getWritePointer (1);
@@ -595,25 +645,25 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
                 result1[i] = mixed;
             }
         }
-
-        updatePeak (outputPeak, jmax (FloatVectorOperations::findMaximum (result0, n),
-                                      -FloatVectorOperations::findMinimum (result0, n),
-                                      FloatVectorOperations::findMaximum (result1, n),
-                                      -FloatVectorOperations::findMinimum (result1, n)));
     }
 
-    // Results -> device outputs.
+    // Results -> second device (virtual cable) and/or the input device's outputs.
+    const auto external = bridge.isActive();
+
+    if (external)
+        bridge.push (result0, result1, n);
+
+    const auto silenceMain = external && ! monitorMain.load (std::memory_order_relaxed);
+
     for (int ch = 0; ch < numOutputs; ++ch)
     {
         if (outputs[ch] == nullptr)
             continue;
 
-        if (ch == 0)
-            FloatVectorOperations::copy (outputs[ch] + offset, result0, n);
-        else if (ch == 1)
-            FloatVectorOperations::copy (outputs[ch] + offset, result1, n);
-        else
+        if (silenceMain || ch > 1)
             FloatVectorOperations::clear (outputs[ch] + offset, n);
+        else
+            FloatVectorOperations::copy (outputs[ch] + offset, ch == 0 ? result0 : result1, n);
     }
 }
 
@@ -627,6 +677,20 @@ void AudioEngine::changeListenerCallback (ChangeBroadcaster* source)
             settings.setValue (pluginListKey, xml.get());
             settings.saveIfNeeded();
         }
+    }
+    else if (source == &outputManager)
+    {
+        if (bridge.isActive())
+        {
+            if (auto xml = outputManager.createStateXml())
+                settings.setValue (outputDeviceKey, xml.get());
+            else
+                settings.removeValue (outputDeviceKey);
+
+            settings.saveIfNeeded();
+        }
+
+        sendChangeMessage();
     }
     else if (source == &deviceManager)
     {
