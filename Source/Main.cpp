@@ -21,6 +21,10 @@ public:
 
         if (! restoreWindowStateFromString (engine.getSettings().getValue ("mainWindowState")))
             centreWithSize (getWidth(), getHeight());
+
+        // Two columns need more room than the single-chain layout.
+        if (engine.getRoutingMode() == RoutingMode::dualMono && getWidth() < 820)
+            setSize (820, getHeight());
     }
 
     void closeButtonPressed() override { closeRequest(); }
@@ -72,18 +76,24 @@ private:
             const auto bypassed = engine->isMasterBypassed();
             m.addItem ("Bypass all", true, bypassed, [this, bypassed] { engine->setMasterBypass (! bypassed); });
 
-            if (engine->getNumSlots() > 0)
+            const auto dual = engine->getRoutingMode() == RoutingMode::dualMono;
+
+            for (int c = 0; c < engine->getNumActiveChains(); ++c)
             {
+                if (engine->getNumSlots (c) == 0)
+                    continue;
+
                 PopupMenu chain;
-                for (int i = 0; i < engine->getNumSlots(); ++i)
+                for (int i = 0; i < engine->getNumSlots (c); ++i)
                 {
-                    auto* slot = engine->getSlot (i);
+                    auto* slot = engine->getSlot (i, c);
                     const auto uid = slot->uid;
                     const auto on = ! slot->bypassed.load();
                     chain.addItem (String (i + 1) + ".  " + slot->description.name, slot->isLoaded(), on,
                                    [this, uid, on] { engine->setBypassed (uid, on); });
                 }
-                m.addSubMenu ("Plugins", chain);
+
+                m.addSubMenu (dual ? (c == 0 ? "Plugins - chain A" : "Plugins - chain B") : "Plugins", chain);
             }
         }
 

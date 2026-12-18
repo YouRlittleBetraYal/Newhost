@@ -70,8 +70,8 @@ void LevelMeter::paint (Graphics& g)
 class SlotCard : public Component
 {
 public:
-    SlotCard (MainComponent& ownerIn, PluginSlot& s, int indexIn)
-        : owner (ownerIn), slot (s), index (indexIn)
+    SlotCard (MainComponent& ownerIn, PluginSlot& s, int indexIn, int chainIn)
+        : owner (ownerIn), slot (s), index (indexIn), chain (chainIn)
     {
         powerButton.setClickingTogglesState (false);
         powerButton.setToggleState (! slot.bypassed.load(), dontSendNotification);
@@ -102,6 +102,7 @@ public:
     }
 
     int getIndex() const noexcept { return index; }
+    int getChain() const noexcept { return chain; }
 
     void paint (Graphics& g) override
     {
@@ -204,13 +205,13 @@ private:
     void showContextMenu()
     {
         PopupMenu m;
-        const auto count = owner.getEngine().getNumSlots();
+        const auto count = owner.getEngine().getNumSlots (chain);
         m.addItem ("Open editor", slot.isLoaded(), false, [this] { owner.openEditor (slot.uid); });
         m.addItem ("Bypass", true, slot.bypassed.load(),
                    [this] { owner.getEngine().setBypassed (slot.uid, ! slot.bypassed.load()); });
         m.addSeparator();
-        m.addItem ("Move up", index > 0, false, [o = &owner, i = index] { o->getEngine().movePlugin (i, i - 1); });
-        m.addItem ("Move down", index < count - 1, false, [o = &owner, i = index] { o->getEngine().movePlugin (i, i + 1); });
+        m.addItem ("Move up", index > 0, false, [o = &owner, c = chain, i = index] { o->getEngine().movePlugin (c, i, i - 1); });
+        m.addItem ("Move down", index < count - 1, false, [o = &owner, c = chain, i = index] { o->getEngine().movePlugin (c, i, i + 1); });
         m.addSeparator();
         m.addItem ("Remove", [o = &owner, uid = slot.uid] { o->getEngine().removePlugin (uid); });
         m.showMenuAsync (PopupMenu::Options().withTargetComponent (this).withMinimumWidth (180));
@@ -219,6 +220,7 @@ private:
     MainComponent& owner;
     PluginSlot& slot;
     int index;
+    int chain;
 
     Theme::IconButton powerButton { "bypass", Theme::Icons::power() };
     Theme::IconButton editButton { "edit", Theme::Icons::sliders() };
@@ -234,15 +236,15 @@ public:
     static constexpr int cardHeight = 64;
     static constexpr int gap = 8;
 
-    explicit ChainList (MainComponent& o) : owner (o) {}
+    ChainList (MainComponent& o, int chainIndex) : owner (o), chain (chainIndex) {}
 
     void rebuild()
     {
         cards.clear();
         auto& engine = owner.getEngine();
 
-        for (int i = 0; i < engine.getNumSlots(); ++i)
-            addAndMakeVisible (cards.add (new SlotCard (owner, *engine.getSlot (i), i)));
+        for (int i = 0; i < engine.getNumSlots (chain); ++i)
+            addAndMakeVisible (cards.add (new SlotCard (owner, *engine.getSlot (i, chain), i, chain)));
 
         updateSize();
         repaint();
@@ -285,7 +287,9 @@ public:
     // DragAndDropTarget
     bool isInterestedInDragSource (const SourceDetails& d) override
     {
-        return dynamic_cast<SlotCard*> (d.sourceComponent.get()) != nullptr;
+        // Plugins can be reordered inside their own chain only.
+        auto* card = dynamic_cast<SlotCard*> (d.sourceComponent.get());
+        return card != nullptr && card->getChain() == chain;
     }
 
     void itemDragMove (const SourceDetails& d) override
@@ -317,7 +321,7 @@ public:
         if (to >= 0 && to != from)
         {
             auto* o = &owner;
-            MessageManager::callAsync ([o, from, to] { o->getEngine().movePlugin (from, to); });
+            MessageManager::callAsync ([o, c = chain, from, to] { o->getEngine().movePlugin (c, from, to); });
         }
     }
 
@@ -349,6 +353,7 @@ private:
     }
 
     MainComponent& owner;
+    int chain;
     OwnedArray<SlotCard> cards;
     int dropIndex = -1;
 };
@@ -457,11 +462,19 @@ public:
 //==============================================================================
 MainComponent::MainComponent (AudioEngine& e) : engine (e)
 {
-    chainList = std::make_unique<ChainList> (*this);
-    chainViewport.setViewedComponent (chainList.get(), false);
-    chainViewport.setScrollBarsShown (true, false);
-    chainViewport.setScrollBarThickness (8);
-    addAndMakeVisible (chainViewport);
+    for (int c = 0; c < AudioEngine::numChains; ++c)
+    {
+        chainLists[c] = std::make_unique<ChainList> (*this, c);
+        chainViewports[c].setViewedComponent (chainLists[c].get(), false);
+        chainViewports[c].setScrollBarsShown (true, false);
+        chainViewports[c].setScrollBarThickness (8);
+        addAndMakeVisible (chainViewports[c]);
+
+        addButtons[c].setColour (TextButton::buttonColourId, C::accent);
+        addButtons[c].setColour (TextButton::textColourOffId, juce::Colours::white);
+        addButtons[c].onClick = [this, c] { showAddPluginMenu (c); };
+        addAndMakeVisible (addButtons[c]);
+    }
 
     masterButton.setFilledWhenOn (true);
     masterButton.setTooltip ("Turn the whole chain on/off");
@@ -475,10 +488,25 @@ MainComponent::MainComponent (AudioEngine& e) : engine (e)
     addAndMakeVisible (inputMeter);
     addAndMakeVisible (outputMeter);
 
-    addButton.setColour (TextButton::buttonColourId, C::accent);
-    addButton.setColour (TextButton::textColourOffId, juce::Colours::white);
-    addButton.onClick = [this] { showAddPluginMenu(); };
-    addAndMakeVisible (addButton);
+    stereoModeButton.setRadioGroupId (4711);
+    dualModeButton.setRadioGroupId (4711);
+    stereoModeButton.setClickingTogglesState (true);
+    dualModeButton.setClickingTogglesState (true);
+    stereoModeButton.setTooltip ("Inputs 1+2 are one stereo signal with one chain");
+    dualModeButton.setTooltip ("Input 1 and input 2 are separate mono signals, each with its own chain");
+    stereoModeButton.onClick = [this] { if (stereoModeButton.getToggleState()) engine.setRoutingMode (RoutingMode::stereo); };
+    dualModeButton.onClick   = [this] { if (dualModeButton.getToggleState())   engine.setRoutingMode (RoutingMode::dualMono); };
+    addAndMakeVisible (stereoModeButton);
+    addAndMakeVisible (dualModeButton);
+
+    outputModeBox.addItem ("Separate outputs", 1);
+    outputModeBox.addItem ("Merge A + B", 2);
+    outputModeBox.setTooltip ("Separate: A goes to output 1, B to output 2.  Merge: A and B are mixed and sent to both outputs");
+    outputModeBox.onChange = [this]
+    {
+        engine.setOutputMode (outputModeBox.getSelectedId() == 2 ? OutputMode::merged : OutputMode::separate);
+    };
+    addAndMakeVisible (outputModeBox);
 
     manageButton.setTooltip ("Scan for plugins and manage the plugin library");
     manageButton.onClick = [this] { showPluginManager(); };
@@ -487,9 +515,13 @@ MainComponent::MainComponent (AudioEngine& e) : engine (e)
     engine.onSlotWillBeRemoved = [this] (int uid) { editorWindows.close (uid); };
     engine.addChangeListener (this);
 
-    chainList->rebuild();
+    for (auto& list : chainLists)
+        list->rebuild();
+
+    shownMode = engine.getRoutingMode();
+    updateModeControls();
     refreshStatus();
-    setSize (460, 640);
+    setSize (shownMode == RoutingMode::dualMono ? 820 : 460, 640);
     startTimerHz (30);
 }
 
@@ -506,6 +538,24 @@ MainComponent::~MainComponent()
         delete settingsWindow.getComponent();
 }
 
+void MainComponent::updateModeControls()
+{
+    const auto dual = engine.getRoutingMode() == RoutingMode::dualMono;
+
+    stereoModeButton.setToggleState (! dual, dontSendNotification);
+    dualModeButton.setToggleState (dual, dontSendNotification);
+    outputModeBox.setSelectedId (engine.getOutputMode() == OutputMode::merged ? 2 : 1, dontSendNotification);
+    outputModeBox.setVisible (dual);
+
+    for (int c = 0; c < AudioEngine::numChains; ++c)
+    {
+        const auto active = c < engine.getNumActiveChains();
+        chainViewports[c].setVisible (active);
+        addButtons[c].setVisible (active);
+        addButtons[c].setButtonText (dual ? (c == 0 ? "Add plugin to A" : "Add plugin to B") : "Add plugin");
+    }
+}
+
 void MainComponent::paint (Graphics& g)
 {
     g.fillAll (C::background);
@@ -517,7 +567,8 @@ void MainComponent::paint (Graphics& g)
     header.removeFromRight (2 * 38 + 8);
     g.setColour (C::text);
     g.setFont (Theme::font (19.0f, true));
-    g.drawText ("Effect chain", header.removeFromTop (26), Justification::centredLeft);
+    g.drawText (engine.getRoutingMode() == RoutingMode::dualMono ? "Dual mono chains" : "Effect chain",
+                header.removeFromTop (26), Justification::centredLeft);
 
     auto statusArea = header.removeFromTop (20);
     g.setColour (statusIsWarning ? C::warning : (engine.isMasterBypassed() ? C::textFaint : C::active));
@@ -534,14 +585,23 @@ void MainComponent::paint (Graphics& g)
     g.setColour (C::border);
     g.drawRoundedRectangle (meters.reduced (0.5f), Theme::radius, 1.0f);
 
-    // Section label
-    auto label = Rectangle<int> (20, (int) meters.getBottom() + 18, getWidth() - 40, 18);
-    g.setColour (C::textFaint);
+    // Column labels
     g.setFont (Theme::font (11.5f, true));
-    const auto n = engine.getNumSlots();
-    g.drawText ("SIGNAL CHAIN", label, Justification::centredLeft);
-    if (n > 0)
-        g.drawText (String (n) + (n == 1 ? " plugin" : " plugins"), label, Justification::centredRight);
+
+    for (int c = 0; c < engine.getNumActiveChains(); ++c)
+    {
+        auto label = columnLabelBounds[c];
+        const auto n = engine.getNumSlots (c);
+
+        g.setColour (C::textFaint);
+        g.drawText (engine.getRoutingMode() == RoutingMode::dualMono
+                        ? String::fromUTF8 (c == 0 ? "INPUT 1  \xe2\x86\x92  CHAIN A" : "INPUT 2  \xe2\x86\x92  CHAIN B")
+                        : String ("SIGNAL CHAIN"),
+                    label, Justification::centredLeft);
+
+        if (n > 0)
+            g.drawText (String (n) + (n == 1 ? " plugin" : " plugins"), label, Justification::centredRight);
+    }
 
     // Footer separator
     g.setColour (C::border.withAlpha (0.6f));
@@ -551,6 +611,7 @@ void MainComponent::paint (Graphics& g)
 void MainComponent::resized()
 {
     auto area = getLocalBounds().reduced (20, 0);
+    const auto dual = engine.getRoutingMode() == RoutingMode::dualMono;
 
     auto header = area.removeFromTop (72).withTrimmedTop (18).removeFromTop (38);
     settingsButton.setBounds (header.removeFromRight (38));
@@ -562,22 +623,68 @@ void MainComponent::resized()
     inputMeter.setBounds (meters.removeFromTop (19));
     outputMeter.setBounds (meters.removeFromBottom (19));
 
-    area.removeFromTop (46);
+    // Mode row
+    area.removeFromTop (12);
+    auto modeRow = area.removeFromTop (34);
+    stereoModeButton.setBounds (modeRow.removeFromLeft (84));
+    modeRow.removeFromLeft (6);
+    dualModeButton.setBounds (modeRow.removeFromLeft (100));
+    manageButton.setBounds (modeRow.removeFromRight (96));
+    modeRow.removeFromRight (10);
+    if (dual)
+        outputModeBox.setBounds (modeRow.removeFromRight (jmin (260, modeRow.getWidth() - 10)));
+
+    // Columns
+    area.removeFromTop (14);
+    auto labelRow = area.removeFromTop (18);
+    area.removeFromTop (10);
 
     auto footer = area.removeFromBottom (76).withSizeKeepingCentre (area.getWidth(), 42);
-    manageButton.setBounds (footer.removeFromRight (110));
-    footer.removeFromRight (10);
-    addButton.setBounds (footer);
-
     area.removeFromBottom (12);
-    chainViewport.setBounds (area.withTrimmedRight (-10)); // room for the scrollbar
-    chainList->setSize (area.getWidth() - (chainViewport.canScrollVertically() ? 2 : 0), area.getHeight());
-    chainList->updateSize();
+
+    const auto columns = engine.getNumActiveChains();
+    const auto columnGap = 16;
+    const auto columnW = (area.getWidth() - columnGap * (columns - 1)) / columns;
+
+    for (int c = 0; c < AudioEngine::numChains; ++c)
+    {
+        if (c >= columns)
+        {
+            columnLabelBounds[c] = {};
+            continue;
+        }
+
+        const auto x = area.getX() + c * (columnW + columnGap);
+        columnLabelBounds[c] = labelRow.withX (x).withWidth (columnW);
+        addButtons[c].setBounds (footer.withX (x).withWidth (columnW));
+
+        auto column = area.withX (x).withWidth (columnW);
+        chainViewports[c].setBounds (column.withTrimmedRight (-10)); // room for the scrollbar
+        chainLists[c]->setSize (column.getWidth() - (chainViewports[c].canScrollVertically() ? 2 : 0), column.getHeight());
+        chainLists[c]->updateSize();
+    }
 }
 
 void MainComponent::changeListenerCallback (ChangeBroadcaster*)
 {
-    chainList->rebuild();
+    const auto mode = engine.getRoutingMode();
+
+    if (mode != shownMode)
+    {
+        shownMode = mode;
+
+        // Two columns need more room.
+        if (mode == RoutingMode::dualMono)
+            if (auto* top = getTopLevelComponent())
+                if (top->getWidth() < 820)
+                    top->setSize (820, top->getHeight());
+    }
+
+    updateModeControls();
+
+    for (auto& list : chainLists)
+        list->rebuild();
+
     refreshStatus();
     resized();
     repaint();
@@ -618,12 +725,13 @@ void MainComponent::refreshStatus()
 //==============================================================================
 void MainComponent::openEditor (int uid)
 {
-    const auto index = engine.indexOfUid (uid);
-    if (auto* slot = engine.getSlot (index))
-        editorWindows.show (*slot);
+    int chain = 0, index = 0;
+    if (engine.findSlot (uid, chain, index))
+        if (auto* slot = engine.getSlot (index, chain))
+            editorWindows.show (*slot);
 }
 
-void MainComponent::showAddPluginMenu()
+void MainComponent::showAddPluginMenu (int chain)
 {
     auto all = engine.getKnownPlugins().getTypes();
     Array<PluginDescription> effects;
@@ -645,11 +753,11 @@ void MainComponent::showAddPluginMenu()
         menu.addItem (1, "Scan for more plugins...");
     }
 
-    menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&addButton)
-                                            .withMinimumWidth (addButton.getWidth())
+    menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&addButtons[chain])
+                                            .withMinimumWidth (addButtons[chain].getWidth())
                                             .withMaximumNumColumns (1)
                                             .withPreferredPopupDirection (PopupMenu::Options::PopupDirection::upwards),
-        [safe = SafePointer<MainComponent> (this), effects] (int result)
+        [safe = SafePointer<MainComponent> (this), effects, chain] (int result)
         {
             if (safe == nullptr || result == 0)
                 return;
@@ -664,7 +772,7 @@ void MainComponent::showAddPluginMenu()
             if (! isPositiveAndBelow (index, effects.size()))
                 return;
 
-            safe->engine.addPlugin (effects.getReference (index), [] (const String& error)
+            safe->engine.addPlugin (effects.getReference (index), chain, [] (const String& error)
             {
                 if (error.isNotEmpty())
                     AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon,

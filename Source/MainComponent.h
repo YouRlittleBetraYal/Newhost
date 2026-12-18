@@ -35,7 +35,7 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
-    void showAddPluginMenu();
+    void showAddPluginMenu (int chain);
     void showPluginManager();
     void showSettings();
     void openEditor (int uid);
@@ -46,6 +46,7 @@ private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void timerCallback() override;
     void refreshStatus();
+    void updateModeControls();
 
     AudioEngine& engine;
     PluginWindowManager editorWindows;
@@ -57,11 +58,17 @@ private:
     Theme::IconButton settingsButton { "Settings", Theme::Icons::gear() };
     LevelMeter inputMeter { "IN" }, outputMeter { "OUT" };
 
-    std::unique_ptr<ChainList> chainList;
-    juce::Viewport chainViewport;
+    std::unique_ptr<ChainList> chainLists[AudioEngine::numChains];
+    juce::Viewport chainViewports[AudioEngine::numChains];
+    juce::TextButton addButtons[AudioEngine::numChains];
 
-    juce::TextButton addButton { "Add plugin" };
+    juce::TextButton stereoModeButton { "Stereo" };
+    juce::TextButton dualModeButton { "Dual mono" };
+    juce::ComboBox outputModeBox;
     juce::TextButton manageButton { "Plugins" };
+
+    RoutingMode shownMode = RoutingMode::stereo;
+    juce::Rectangle<int> columnLabelBounds[AudioEngine::numChains];
 
     juce::Component::SafePointer<juce::DocumentWindow> pluginManagerWindow;
     juce::Component::SafePointer<juce::DialogWindow> settingsWindow;
