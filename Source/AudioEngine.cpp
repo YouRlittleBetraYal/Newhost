@@ -43,6 +43,24 @@ AudioEngine::AudioEngine (PropertiesFile& s) : settings (s)
     if (error.isNotEmpty())
         Logger::writeToLog ("Audio device error: " + error);
 
+    // First run: prefer ASIO (lowest latency) when a driver is installed.
+    if (savedDevice == nullptr)
+    {
+        for (auto* type : deviceManager.getAvailableDeviceTypes())
+        {
+            if (type->getTypeName() == "ASIO")
+            {
+                type->scanForDevices();
+
+                if (type->getDeviceNames().size() > 0)
+                {
+                    deviceManager.setCurrentAudioDeviceType ("ASIO", true);
+                    break;
+                }
+            }
+        }
+    }
+
     if (auto* device = deviceManager.getCurrentAudioDevice())
     {
         currentSampleRate = device->getCurrentSampleRate();

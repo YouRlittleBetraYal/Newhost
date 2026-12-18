@@ -10,8 +10,18 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Download ASIO SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://download.steinberg.net/sdk_downloads/asiosdk_2.3.3_2019-06-14.zip" -OutFile asio.zip
+          Expand-Archive asio.zip -DestinationPath asio
+          $hdr = Get-ChildItem asio -Recurse -Filter iasiodrv.h | Select-Object -First 1
+          if (-not $hdr) { throw "iasiodrv.h not found in ASIO SDK" }
+          $root = $hdr.Directory.Parent.FullName
+          "ASIO_SDK=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "ASIO SDK root: $root"
       - name: Configure
-        run: cmake -S . -B build -A x64
+        run: cmake -S . -B build -A x64 "-DLIGHTHOST_ASIO_SDK=$env:ASIO_SDK"
       - name: Build
         run: cmake --build build --config Release --parallel
       - uses: actions/upload-artifact@v4
