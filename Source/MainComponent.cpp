@@ -634,18 +634,23 @@ private:
 class OutputRow : public Component
 {
 public:
-    static constexpr int height = 78;
+    std::function<void()> onHeightChanged;
 
     OutputRow (MainComponent& o, int id) : owner (o), routeId (id)
     {
         auto* route = owner.getEngine().findRoute (routeId);
         const auto isCard = route != nullptr && route->isCard;
+        const auto l = route != nullptr ? route->sourceLeft.load()  : OutputRoute::sourceSilence;
+        const auto r = route != nullptr ? route->sourceRight.load() : OutputRoute::sourceSilence;
 
-        fill (leftBox,  route != nullptr ? route->sourceLeft.load()  : OutputRoute::sourceSilence);
-        fill (rightBox, route != nullptr ? route->sourceRight.load() : OutputRoute::sourceSilence);
+        expanded = presetFor (l, r) == customId;
+        fillPresets (l, r);
+        fillSource (leftBox, l);
+        fillSource (rightBox, r);
 
-        leftBox.onChange  = [this] { chosen (true,  leftBox); };
-        rightBox.onChange = [this] { chosen (false, rightBox); };
+        presetBox.onChange = [this] { presetChosen(); };
+        leftBox.onChange   = [this] { sourceChosen (true,  leftBox); };
+        rightBox.onChange  = [this] { sourceChosen (false, rightBox); };
 
         powerButton.setClickingTogglesState (false);
         powerButton.setFilledWhenOn (true);
@@ -655,9 +660,9 @@ public:
         {
             auto& engine = owner.getEngine();
 
-            if (auto* r = engine.findRoute (routeId))
+            if (auto* rt = engine.findRoute (routeId))
             {
-                const auto on = ! r->enabled.load();
+                const auto on = ! rt->enabled.load();
                 engine.setRouteEnabled (routeId, on);
                 powerButton.setToggleState (on, dontSendNotification);
                 repaint();
@@ -671,16 +676,22 @@ public:
             MessageManager::callAsync ([safe, id] { if (safe != nullptr) safe->removeRoute (id); });
         };
 
-        deviceButton.setButtonText ("Device...");
+        deviceButton.setButtonText ("Choose device");
         deviceButton.setTooltip ("Choose the device (for example a virtual cable)");
         deviceButton.onClick = [this] { owner.showRouteDeviceDialog (routeId); };
-        deviceButton.setVisible (! isCard);
 
-        for (auto* c : std::initializer_list<Component*> { &leftBox, &rightBox, &powerButton, &removeButton, &deviceButton })
+        presetBox.setTooltip ("What this output plays");
+
+        for (auto* c : std::initializer_list<Component*> { &presetBox, &leftBox, &rightBox, &powerButton,
+                                                           &removeButton, &deviceButton })
             addAndMakeVisible (c);
 
         deviceButton.setVisible (! isCard);
+        leftBox.setVisible (expanded);
+        rightBox.setVisible (expanded);
     }
+
+    int getDesiredHeight() const noexcept   { return expanded ? 118 : 82; }
 
     void paint (Graphics& g) override
     {
@@ -704,13 +715,11 @@ public:
 
         if (route->isCard)
         {
-            title = "Sound card outputs";
-            if (name.isNotEmpty())
-                title << String::fromUTF8 ("  \xc2\xb7  ") << name;
+            title = name.isNotEmpty() ? "Back to sound card  (" + name + ")" : String ("Back to sound card");
         }
         else if (name.isEmpty())
         {
-            title = "Choose device...";
+            title = "No device chosen yet";
             colour = C::warning;
         }
         else
@@ -722,10 +731,17 @@ public:
         g.setFont (Theme::font (14.0f, true));
         g.drawText (title, titleArea, Justification::centredLeft, true);
 
-        g.setColour (C::textFaint);
-        g.setFont (Theme::font (12.0f, true));
-        g.drawText ("L", labelL, Justification::centredLeft);
-        g.drawText ("R", labelR, Justification::centredLeft);
+        g.setColour (C::textDim);
+        g.setFont (Theme::font (12.5f));
+        g.drawText ("Plays", playsLabel, Justification::centredLeft);
+
+        if (expanded)
+        {
+            g.setColour (C::textFaint);
+            g.setFont (Theme::font (12.0f, true));
+            g.drawText ("Left", labelL, Justification::centredLeft);
+            g.drawText ("Right", labelR, Justification::centredLeft);
+        }
     }
 
     void resized() override
@@ -733,35 +749,79 @@ public:
         auto area = getLocalBounds().reduced (12, 8);
         auto top = area.removeFromTop (32);
 
+        powerButton.setBounds (top.removeFromLeft (32));
+        top.removeFromLeft (8);
         removeButton.setBounds (top.removeFromRight (32));
-        top.removeFromRight (2);
-        powerButton.setBounds (top.removeFromRight (32));
         top.removeFromRight (6);
 
         if (deviceButton.isVisible())
         {
-            deviceButton.setBounds (top.removeFromRight (84).reduced (0, 2));
+            deviceButton.setBounds (top.removeFromRight (112).reduced (0, 2));
             top.removeFromRight (8);
         }
 
         titleArea = top;
 
-        area.removeFromTop (6);
-        auto bottom = area.removeFromTop (28);
-        const auto half = (bottom.getWidth() - 16) / 2;
+        area.removeFromTop (8);
+        auto line = area.removeFromTop (30);
+        playsLabel = line.removeFromLeft (44);
+        presetBox.setBounds (line);
 
-        auto left = bottom.removeFromLeft (half);
-        bottom.removeFromLeft (16);
-        auto right = bottom;
-
-        labelL = left.removeFromLeft (16);
-        labelR = right.removeFromLeft (16);
-        leftBox.setBounds (left);
-        rightBox.setBounds (right);
+        if (expanded)
+        {
+            area.removeFromTop (8);
+            auto sides = area.removeFromTop (28);
+            const auto half = (sides.getWidth() - 16) / 2;
+            auto left = sides.removeFromLeft (half);
+            sides.removeFromLeft (16);
+            labelL = left.removeFromLeft (40);
+            labelR = sides.removeFromLeft (40);
+            leftBox.setBounds (left);
+            rightBox.setBounds (sides);
+        }
     }
 
 private:
-    void fill (ComboBox& box, int source)
+    static constexpr int silenceId = 1, mixId = 2, customId = 3, monoBase = 100, pairBase = 200;
+
+    int presetFor (int l, int r) const
+    {
+        const auto inputs = owner.getEngine().getNumInputChannels();
+
+        if (l == r)
+        {
+            if (l == OutputRoute::sourceSilence) return silenceId;
+            if (l == OutputRoute::sourceMix)     return mixId;
+            if (l >= 0 && l < inputs)            return monoBase + l;
+        }
+        else if (l >= 0 && r == l + 1 && l % 2 == 0 && r < inputs)
+        {
+            return pairBase + l / 2;
+        }
+
+        return customId;
+    }
+
+    void fillPresets (int l, int r)
+    {
+        const auto inputs = owner.getEngine().getNumInputChannels();
+
+        presetBox.clear (dontSendNotification);
+
+        for (int k = 0; k < inputs; ++k)
+            presetBox.addItem ("Input " + String (k + 1) + "  (both sides)", monoBase + k);
+
+        for (int k = 0; 2 * k + 1 < inputs; ++k)
+            presetBox.addItem ("Stereo: input " + String (2 * k + 1) + " left, input " + String (2 * k + 2) + " right", pairBase + k);
+
+        presetBox.addItem ("Mix of all inputs", mixId);
+        presetBox.addItem ("Silence", silenceId);
+        presetBox.addSeparator();
+        presetBox.addItem ("Custom: left and right separately...", customId);
+        presetBox.setSelectedId (presetFor (l, r), dontSendNotification);
+    }
+
+    void fillSource (ComboBox& box, int source)
     {
         box.clear (dontSendNotification);
         box.addItem ("Silence", 1);
@@ -782,7 +842,43 @@ private:
                            dontSendNotification);
     }
 
-    void chosen (bool left, ComboBox& box)
+    void applyPair (int l, int r)
+    {
+        auto& engine = owner.getEngine();
+        engine.setRouteSource (routeId, true, l);
+        engine.setRouteSource (routeId, false, r);
+        fillSource (leftBox, l);
+        fillSource (rightBox, r);
+    }
+
+    void setExpanded (bool shouldExpand)
+    {
+        if (expanded == shouldExpand)
+            return;
+
+        expanded = shouldExpand;
+        leftBox.setVisible (expanded);
+        rightBox.setVisible (expanded);
+
+        if (onHeightChanged)
+            onHeightChanged();
+    }
+
+    void presetChosen()
+    {
+        const auto id = presetBox.getSelectedId();
+
+        if (id == customId)  { setExpanded (true);  return; }
+
+        if      (id == silenceId) applyPair (OutputRoute::sourceSilence, OutputRoute::sourceSilence);
+        else if (id == mixId)     applyPair (OutputRoute::sourceMix, OutputRoute::sourceMix);
+        else if (id >= pairBase)  applyPair (2 * (id - pairBase), 2 * (id - pairBase) + 1);
+        else                      applyPair (id - monoBase, id - monoBase);
+
+        setExpanded (false);
+    }
+
+    void sourceChosen (bool left, ComboBox& box)
     {
         const auto id = box.getSelectedId();
         const auto source = id == 1 ? OutputRoute::sourceSilence
@@ -793,17 +889,18 @@ private:
 
     MainComponent& owner;
     int routeId;
-    ComboBox leftBox, rightBox;
+    bool expanded = false;
+    ComboBox presetBox, leftBox, rightBox;
     Theme::IconButton powerButton { "enabled", Theme::Icons::power() };
     Theme::IconButton removeButton { "remove", Theme::Icons::cross() };
     TextButton deviceButton;
-    Rectangle<int> titleArea, labelL, labelR;
+    Rectangle<int> titleArea, playsLabel, labelL, labelR;
 };
 
 class OutputsPanel : public Component
 {
 public:
-    static constexpr int headerHeight = 40;
+    static constexpr int headerHeight = 48;
 
     explicit OutputsPanel (MainComponent& o) : owner (o)
     {
@@ -827,7 +924,11 @@ public:
 
         for (int i = 0; i < engine.getNumRoutes(); ++i)
             if (auto* r = engine.getRoute (i))
-                rowsHolder.addAndMakeVisible (rows.add (new OutputRow (owner, r->id)));
+            {
+                auto* row = rows.add (new OutputRow (owner, r->id));
+                row->onHeightChanged = [this] { layoutRows(); };
+                rowsHolder.addAndMakeVisible (row);
+            }
 
         layoutRows();
         repaint();
@@ -837,7 +938,11 @@ public:
     {
         g.setColour (C::textFaint);
         g.setFont (Theme::font (11.5f, true));
-        g.drawText ("OUTPUTS", 0, 0, 200, headerHeight - 6, Justification::centredLeft);
+        g.drawText ("OUTPUTS", 0, 0, 200, 22, Justification::centredLeft);
+        g.setColour (C::textDim);
+        g.setFont (Theme::font (12.0f));
+        g.drawText ("Where the processed sound goes: a virtual cable, another device or back to the sound card",
+                    0, 22, getWidth() - 130, 18, Justification::centredLeft, true);
 
         if (rows.isEmpty())
         {
@@ -852,8 +957,8 @@ public:
     void resized() override
     {
         auto area = getLocalBounds();
-        auto header = area.removeFromTop (headerHeight).withTrimmedBottom (6);
-        addButton.setBounds (header.removeFromRight (120));
+        auto header = area.removeFromTop (headerHeight).withTrimmedBottom (8);
+        addButton.setBounds (header.removeFromRight (120).withHeight (32));
         viewport.setBounds (area);
         layoutRows();
     }
@@ -862,12 +967,16 @@ private:
     void layoutRows()
     {
         const auto w = viewport.getMaximumVisibleWidth();
-        const auto n = rows.size();
-        const auto h = jmax (viewport.getHeight(), n * (OutputRow::height + 8));
-        rowsHolder.setSize (w, h);
+        auto y = 0;
 
-        for (int i = 0; i < n; ++i)
-            rows[i]->setBounds (0, i * (OutputRow::height + 8), w, OutputRow::height);
+        for (auto* row : rows)
+        {
+            const auto h = row->getDesiredHeight();
+            row->setBounds (0, y, w, h);
+            y += h + 8;
+        }
+
+        rowsHolder.setSize (w, jmax (viewport.getHeight(), y));
     }
 
     void showAddMenu()
@@ -875,8 +984,8 @@ private:
         auto& engine = owner.getEngine();
 
         PopupMenu m;
-        m.addItem (1, "Virtual cable / other device...");
-        m.addItem (2, "Sound card outputs", ! engine.hasCardRoute());
+        m.addItem (1, "Virtual cable or other device...");
+        m.addItem (2, "Back to the sound card", ! engine.hasCardRoute());
 
         m.showMenuAsync (PopupMenu::Options().withTargetComponent (&addButton).withMinimumWidth (240)
                                              .withPreferredPopupDirection (PopupMenu::Options::PopupDirection::upwards),
@@ -1023,7 +1132,7 @@ void MainComponent::resized()
     manageButton.setBounds (modeRow.removeFromRight (96));
 
     area.removeFromBottom (16);
-    outputsPanel->setBounds (area.removeFromBottom (232));
+    outputsPanel->setBounds (area.removeFromBottom (270));
     area.removeFromBottom (16);
     area.removeFromTop (14);
 
