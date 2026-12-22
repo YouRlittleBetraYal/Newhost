@@ -6,6 +6,9 @@
 #include "Theme.h"
 
 class ChainList;
+class ChainColumn;
+class ColumnsHolder;
+class OutputsPanel;
 
 //==============================================================================
 class LevelMeter : public juce::Component
@@ -37,10 +40,14 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
-    void showAddPluginMenu (int chain);
+    void showAddPluginMenu (int chain, juce::Component* target);
     void showPluginManager();
     void showSettings();
     void openEditor (int uid);
+
+    /** Opens the device chooser of an output (a virtual cable, for example). */
+    void showRouteDeviceDialog (int routeId);
+    void removeRoute (int routeId);
 
     AudioEngine& getEngine() noexcept { return engine; }
 
@@ -49,6 +56,8 @@ private:
     void timerCallback() override;
     void refreshStatus();
     void updateModeControls();
+    void layoutColumns();
+    void closeRouteDialog (int routeId);
 
     AudioEngine& engine;
     PluginWindowManager editorWindows;
@@ -58,25 +67,25 @@ private:
 
     Theme::IconButton masterButton { "Process audio", Theme::Icons::power() };
     Theme::IconButton settingsButton { "Settings", Theme::Icons::gear() };
-    LevelMeter inputMeter { "IN" }, outputMeter { "OUT" };
-
-    std::unique_ptr<ChainList> chainLists[AudioEngine::numChains];
-    juce::Viewport chainViewports[AudioEngine::numChains];
-    juce::TextButton addButtons[AudioEngine::numChains];
 
     juce::TextButton stereoModeButton { "Stereo" };
-    juce::TextButton dualModeButton { "Dual mono" };
-    juce::ComboBox outputModeBox;
+    juce::TextButton splitModeButton { "Separate inputs" };
     juce::TextButton manageButton { "Plugins" };
 
-    RoutingMode shownMode = RoutingMode::stereo;
-    juce::Rectangle<int> columnLabelBounds[AudioEngine::numChains];
-    juce::Rectangle<int> columnMeterBounds[AudioEngine::numChains];
-    LevelMeter columnInMeters[AudioEngine::numChains], columnOutMeters[AudioEngine::numChains];
+    std::unique_ptr<ColumnsHolder> columnsHolder;
+    juce::Viewport columnsViewport;
+    std::unique_ptr<OutputsPanel> outputsPanel;
+
+    struct RouteDialog { int routeId; juce::Component::SafePointer<juce::DialogWindow> window; };
+    std::vector<RouteDialog> routeDialogs;
+
+    RoutingMode shownMode = RoutingMode::split;
+    int shownChains = 0;
 
     juce::Component::SafePointer<juce::DocumentWindow> pluginManagerWindow;
     juce::Component::SafePointer<juce::DialogWindow> settingsWindow;
     juce::TooltipWindow tooltips { this, 600 };
 
+    friend class ColumnsHolder;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
 };

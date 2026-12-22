@@ -20,26 +20,35 @@ struct PluginSlot
     bool isLoaded() const noexcept { return instance != nullptr; }
 };
 
-/** How the two inputs of the audio interface are used. */
+/** How the inputs of the audio interface are turned into chains. */
 enum class RoutingMode
 {
-    stereo   = 0,   // inputs 1+2 are one stereo signal through one chain
-    dualMono = 1    // input 1 and input 2 are independent mono signals, each with its own chain
-};
-
-/** What happens to the two chains' results in dual-mono mode. */
-enum class OutputMode
-{
-    separate = 0,   // chain A -> output 1, chain B -> output 2
-    merged   = 1    // (A + B) / 2 -> both outputs
+    stereo = 0,   // inputs are linked in pairs (1+2, 3+4, ...): one stereo chain per pair
+    split  = 1    // every input is an independent mono signal with its own chain
 };
 
 /**
-    Effect chains: input -> plugin 1 -> plugin 2 -> ... -> output.
+    One destination of the processed audio: either the outputs of the sound card the audio comes
+    from, or a second device (typically a virtual cable). The left and right channel of every
+    destination pick their source independently.
+*/
+struct OutputRoute
+{
+    static constexpr int sourceSilence = -1;
+    static constexpr int sourceMix     = -2;     // average of all inputs; otherwise a 0-based input index
 
-    * Stereo mode: one chain (index 0) processes the stereo input.
-    * Dual-mono mode: chain 0 processes input 1 and chain 1 processes input 2, completely
-      independently. Plugins are switched to mono layouts when they support it.
+    int id = 0;
+    bool isCard = false;                         // true: outputs of the input device itself
+    std::atomic<bool> enabled { true };
+    std::atomic<int> sourceLeft { 0 }, sourceRight { 1 };
+
+    OutputBridge bridge;                         // used by device routes only
+    std::unique_ptr<juce::AudioDeviceManager> manager;   // device routes only (declared after bridge)
+};
+
+/**
+    The engine: input device -> one chain of plugins per input (or per stereo pair) -> any number of
+    output routes.
 
     Bypass and reordering never touch plugin instances: bypass is an atomic flag and reordering
     swaps a vector of pointers.
@@ -52,7 +61,7 @@ class AudioEngine : private juce::AudioIODeviceCallback,
                     public juce::ChangeBroadcaster
 {
 public:
-    static constexpr int numChains = 2;
+    static constexpr int maxChains = 8;          // also the maximum number of inputs
 
     explicit AudioEngine (juce::PropertiesFile& settings);
     ~AudioEngine() override;
@@ -64,6 +73,18 @@ public:
     juce::File getDeadMansPedalFile() const;
 
     //==============================================================================
+    // Inputs and chains
+    int getNumInputChannels() const noexcept                        { return juce::jlimit (1, maxChains, numInputChannels.load()); }
+    RoutingMode getRoutingMode() const noexcept                     { return (RoutingMode) routingMode.load(); }
+    void setRoutingMode (RoutingMode);
+
+    /** Number of chains in use: one per input, or one per pair of inputs in stereo mode. */
+    int getNumActiveChains() const noexcept
+    {
+        const auto n = getNumInputChannels();
+        return getRoutingMode() == RoutingMode::split ? n : (n + 1) / 2;
+    }
+
     int getNumSlots (int chain = 0) const noexcept;
     PluginSlot* getSlot (int index, int chain = 0) const;
 
@@ -80,34 +101,28 @@ public:
     void setMasterBypass (bool) noexcept;
     bool isMasterBypassed() const noexcept                          { return masterBypass.load(); }
 
-    RoutingMode getRoutingMode() const noexcept                     { return (RoutingMode) routingMode.load(); }
-    void setRoutingMode (RoutingMode);
-
-    OutputMode getOutputMode() const noexcept                       { return (OutputMode) outputMode.load(); }
-    void setOutputMode (OutputMode);
-
-    /** Number of chains that are currently in use (1 in stereo mode, 2 in dual-mono mode). */
-    int getNumActiveChains() const noexcept                         { return getRoutingMode() == RoutingMode::dualMono ? 2 : 1; }
-
     //==============================================================================
-    /** Optional second output device (e.g. a virtual cable). While enabled, the processed audio goes
-        there instead of the outputs of the input device. */
-    juce::AudioDeviceManager& getOutputDeviceManager() noexcept     { return outputManager; }
-    void setExternalOutputEnabled (bool);
-    bool isExternalOutputEnabled() const noexcept                   { return bridge.isActive(); }
-    juce::String getExternalOutputName() const;
+    // Outputs
+    int getNumRoutes() const noexcept                               { return (int) routes.size(); }
+    OutputRoute* getRoute (int index) const;
+    OutputRoute* findRoute (int routeId) const;
+    bool hasCardRoute() const;
 
-    /** When the external output is on, also play the result on the input device's outputs. */
-    void setMonitorMainOutput (bool);
-    bool isMonitoringMainOutput() const noexcept                    { return monitorMain.load(); }
+    /** Adds an output that plays on a second device. No device is opened until one is chosen. */
+    OutputRoute& addDeviceRoute();
+    void addCardRoute();
+    void removeRoute (int routeId);
+    void setRouteSource (int routeId, bool leftChannel, int source);
+    void setRouteEnabled (int routeId, bool shouldBeEnabled);
+    juce::String getRouteDeviceName (const OutputRoute&) const;
 
     /** Called just before a slot's plugin instance is destroyed, so editors can be closed. */
     std::function<void (int uid)> onSlotWillBeRemoved;
 
     //==============================================================================
     /** Peak levels since the last call (0..1+), reset on read. */
-    float takeInputPeak (int chain = 0) noexcept                    { return inputPeaks[juce::jlimit (0, numChains - 1, chain)].exchange (0.0f); }
-    float takeOutputPeak (int chain = 0) noexcept                   { return outputPeaks[juce::jlimit (0, numChains - 1, chain)].exchange (0.0f); }
+    float takeInputPeak (int chain) noexcept                        { return inputPeaks[juce::jlimit (0, maxChains - 1, chain)].exchange (0.0f); }
+    float takeOutputPeak (int chain) noexcept                       { return outputPeaks[juce::jlimit (0, maxChains - 1, chain)].exchange (0.0f); }
 
     double getSampleRate() const noexcept                           { return currentSampleRate; }
     int getBlockSize() const noexcept                               { return currentBlockSize; }
@@ -127,11 +142,17 @@ private:
     void loadState();
     void loadChain (const juce::XmlElement&, Chain&);
     std::unique_ptr<juce::XmlElement> createChainXml (const Chain&, const juce::String& tag) const;
+    void loadRoutes();
+    std::unique_ptr<juce::XmlElement> createRoutesXml() const;
+    std::shared_ptr<OutputRoute> createRoute (bool isCard, const juce::XmlElement* deviceState);
+    void shutdownRoute (OutputRoute&);
+
     std::unique_ptr<juce::AudioPluginInstance> prepareInstance (std::unique_ptr<juce::AudioPluginInstance>);
     void applyLayoutAndPrepare (juce::AudioPluginInstance&) const;
     void reconfigureAllPlugins();
     void publishChains();
-    bool wantsMonoPlugins() const noexcept                          { return getRoutingMode() == RoutingMode::dualMono; }
+    void publishRoutes();
+    bool wantsMonoPlugins() const noexcept                          { return getRoutingMode() == RoutingMode::split; }
 
     // AudioIODeviceCallback
     void audioDeviceIOCallbackWithContext (const float* const* inputs, int numInputs,
@@ -151,27 +172,31 @@ private:
     //==============================================================================
     juce::PropertiesFile& settings;
     juce::AudioDeviceManager deviceManager;
-    OutputBridge bridge;                      // must outlive outputManager
-    juce::AudioDeviceManager outputManager;
     juce::AudioPluginFormatManager formatManager;
     juce::KnownPluginList knownPlugins;
 
-    Chain chains[numChains];
+    Chain chains[maxChains];
     juce::SpinLock chainLock;
 
+    std::vector<std::shared_ptr<OutputRoute>> routes;        // message-thread view
+    std::vector<std::shared_ptr<OutputRoute>> audioRoutes;   // audio-thread view
+    juce::SpinLock routeLock;
+
     juce::AudioBuffer<float> workBuffer;     // scratch used while a chain is processed
-    juce::AudioBuffer<float> resultBuffer;   // finished mono result of each chain (dual-mono mode)
+    juce::AudioBuffer<float> resultBuffer;   // finished mono result of every input
+    juce::AudioBuffer<float> mixBuffer;      // average of all results
+    juce::AudioBuffer<float> silenceBuffer;
     juce::MidiBuffer midiBuffer;
     static constexpr int maxChannels = 64;
 
     std::atomic<bool> masterBypass { false };
-    std::atomic<int> routingMode { (int) RoutingMode::stereo };
-    std::atomic<int> outputMode { (int) OutputMode::separate };
-    std::atomic<bool> monitorMain { false };
-    std::atomic<float> inputPeaks[numChains] {}, outputPeaks[numChains] {};
+    std::atomic<int> routingMode { (int) RoutingMode::split };
+    std::atomic<int> numInputChannels { 2 };
+    std::atomic<float> inputPeaks[maxChains] {}, outputPeaks[maxChains] {};
     double currentSampleRate = 48000.0;
     int currentBlockSize = 512;
     int nextUid = 1;
+    int nextRouteId = 1;
     bool isLoadingState = false;
     std::shared_ptr<bool> aliveFlag = std::make_shared<bool> (true);
 

@@ -17,14 +17,14 @@ public:
         setTitleBarHeight (38);
         setContentOwned (new MainComponent (engine), true);
         setResizable (true, false);
-        setResizeLimits (400, 480, 900, 1600);
+        setResizeLimits (480, 640, 3000, 2000);
 
         if (! restoreWindowStateFromString (engine.getSettings().getValue ("mainWindowState")))
             centreWithSize (getWidth(), getHeight());
 
-        // Two columns need more room than the single-chain layout.
-        if (engine.getRoutingMode() == RoutingMode::dualMono && getWidth() < 820)
-            setSize (820, getHeight());
+        // Several columns and the output list need some room.
+        if (getWidth() < 560 || getHeight() < 640)
+            setSize (jmax (560, getWidth()), jmax (700, getHeight()));
     }
 
     void closeButtonPressed() override { closeRequest(); }
@@ -76,7 +76,7 @@ private:
             const auto bypassed = engine->isMasterBypassed();
             m.addItem ("Bypass all", true, bypassed, [this, bypassed] { engine->setMasterBypass (! bypassed); });
 
-            const auto dual = engine->getRoutingMode() == RoutingMode::dualMono;
+            const auto split = engine->getRoutingMode() == RoutingMode::split;
 
             for (int c = 0; c < engine->getNumActiveChains(); ++c)
             {
@@ -93,7 +93,9 @@ private:
                                    [this, uid, on] { engine->setBypassed (uid, on); });
                 }
 
-                m.addSubMenu (dual ? (c == 0 ? "Plugins - chain A" : "Plugins - chain B") : "Plugins", chain);
+                m.addSubMenu (split ? "Plugins - input " + String (c + 1)
+                                    : engine->getNumActiveChains() > 1 ? "Plugins - inputs " + String (2 * c + 1) + "+" + String (2 * c + 2)
+                                                                       : String ("Plugins"), chain);
             }
         }
 

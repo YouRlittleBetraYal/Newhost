@@ -364,12 +364,9 @@ private:
 class SettingsContent : public Component
 {
 public:
-    std::function<void()> onHeightChanged;
-
     explicit SettingsContent (AudioEngine& e)
         : engine (e),
-          inputSelector (e.getDeviceManager(), 0, 2, 0, 2, false, false, true, false),
-          outputSelector (e.getOutputDeviceManager(), 0, 0, 0, 2, false, false, true, false)
+          inputSelector (e.getDeviceManager(), 0, AudioEngine::maxChains, 0, 2, false, false, false, false)
     {
         auto& settings = engine.getSettings();
 
@@ -381,26 +378,11 @@ public:
 
         closeToTray.setToggleState (settings.getBoolValue ("closeToTray", defaultCloseToTray()), dontSendNotification);
         startMinimised.setToggleState (settings.getBoolValue ("startMinimised", false), dontSendNotification);
-        externalOutput.setToggleState (engine.isExternalOutputEnabled(), dontSendNotification);
-        monitorMain.setToggleState (engine.isMonitoringMainOutput(), dontSendNotification);
 
         closeToTray.onClick    = [=] { saveToggle ("closeToTray", closeToTray); };
         startMinimised.onClick = [=] { saveToggle ("startMinimised", startMinimised); };
 
-        externalOutput.onClick = [this]
-        {
-            engine.setExternalOutputEnabled (externalOutput.getToggleState());
-            resized();
-            if (onHeightChanged) onHeightChanged();
-        };
-
-        monitorMain.onClick = [this] { engine.setMonitorMainOutput (monitorMain.getToggleState()); };
-
-        externalOutput.setTooltip ("Sends the processed audio to another device, for example VB-Cable, "
-                                   "instead of back to the outputs of the sound card you record from");
-
-        for (auto* c : std::initializer_list<Component*> { &inputSelector, &outputSelector, &closeToTray,
-                                                           &startMinimised, &externalOutput, &monitorMain })
+        for (auto* c : std::initializer_list<Component*> { &inputSelector, &closeToTray, &startMinimised })
             addAndMakeVisible (c);
 
         resized();
@@ -421,22 +403,12 @@ public:
     {
         g.setColour (C::textFaint);
         g.setFont (Theme::font (11.5f, true));
-        g.drawText ("INPUT AUDIO DEVICE", 24, inputHeaderY, 300, 20, Justification::centredLeft);
-        g.drawText ("OUTPUT", 24, outputHeaderY, 300, 20, Justification::centredLeft);
+        g.drawText ("INPUT AUDIO DEVICE  (every enabled input becomes its own channel)", 24, inputHeaderY, getWidth() - 48, 20,
+                    Justification::centredLeft);
         g.drawText ("BEHAVIOUR", 24, behaviourHeaderY, 300, 20, Justification::centredLeft);
 
         g.setColour (C::border);
-        g.fillRect (24, outputHeaderY - 10, getWidth() - 48, 1);
         g.fillRect (24, behaviourHeaderY - 10, getWidth() - 48, 1);
-
-        if (externalOutput.getToggleState())
-        {
-            g.setColour (C::textDim);
-            g.setFont (Theme::font (12.5f));
-            g.drawFittedText ("Choose the device the processed audio is sent to (for example \"CABLE Input\" of VB-Cable). "
-                              "Use a different driver type than ASIO here, such as Windows Audio.",
-                              captionBounds, Justification::topLeft, 3);
-        }
     }
 
     void resized() override
@@ -446,33 +418,9 @@ public:
 
         inputHeaderY = y;
         y += 26;
-        inputSelector.setBounds (x, y, w, 300);
-        y += 300 + 22;
+        inputSelector.setBounds (x, y, w, 380);
+        y += 380 + 22;
 
-        outputHeaderY = y;
-        y += 30;
-        externalOutput.setBounds (x + 12, y, w - 12, 30);
-        y += 34;
-
-        const auto on = externalOutput.getToggleState();
-        outputSelector.setVisible (on);
-        monitorMain.setVisible (on);
-
-        if (on)
-        {
-            captionBounds = { x + 12, y, w - 12, 50 };
-            y += 54;
-            outputSelector.setBounds (x, y, w, 230);
-            y += 230 + 4;
-            monitorMain.setBounds (x + 12, y, w - 12, 30);
-            y += 34;
-        }
-        else
-        {
-            captionBounds = {};
-        }
-
-        y += 14;
         behaviourHeaderY = y;
         y += 30;
         closeToTray.setBounds (x + 12, y, w - 12, 30);
@@ -486,13 +434,10 @@ public:
 
 private:
     AudioEngine& engine;
-    AudioDeviceSelectorComponent inputSelector, outputSelector;
-    ToggleButton externalOutput { "Send audio to a separate output device (e.g. a virtual cable)" };
-    ToggleButton monitorMain { "Also play on the outputs of the input sound card" };
+    AudioDeviceSelectorComponent inputSelector;
     ToggleButton closeToTray { "Keep running in the tray when the window is closed" };
     ToggleButton startMinimised { "Start hidden in the tray" };
-    Rectangle<int> captionBounds;
-    int inputHeaderY = 0, outputHeaderY = 0, behaviourHeaderY = 0, requiredHeight = 600;
+    int inputHeaderY = 0, behaviourHeaderY = 0, requiredHeight = 600;
 };
 
 class SettingsComponent : public Component
@@ -504,8 +449,6 @@ public:
         viewport.setScrollBarsShown (true, false);
         viewport.setScrollBarThickness (8);
         addAndMakeVisible (viewport);
-
-        content.onHeightChanged = [this] { layoutContent(); };
         setSize (560, 640);
     }
 
@@ -514,17 +457,12 @@ public:
     void resized() override
     {
         viewport.setBounds (getLocalBounds());
-        layoutContent();
-    }
-
-private:
-    void layoutContent()
-    {
         const auto width = viewport.getMaximumVisibleWidth();
         content.setSize (width, 10);        // lets resized() lay out for this width
         content.setSize (width, content.getRequiredHeight());
     }
 
+private:
     SettingsContent content;
     Viewport viewport;
 };
@@ -552,28 +490,435 @@ public:
 };
 
 //==============================================================================
+// One column: the chain of an input (or of a pair of inputs)
+//==============================================================================
+class ChainColumn : public Component
+{
+public:
+    ChainColumn (MainComponent& o, int chainIndex) : owner (o), chain (chainIndex), list (o, chainIndex)
+    {
+        inMeter.setLabel ("IN");
+        outMeter.setLabel ("OUT");
+        addAndMakeVisible (inMeter);
+        addAndMakeVisible (outMeter);
+
+        viewport.setViewedComponent (&list, false);
+        viewport.setScrollBarsShown (true, false);
+        viewport.setScrollBarThickness (8);
+        addAndMakeVisible (viewport);
+
+        addButton.setButtonText ("Add plugin");
+        addButton.setColour (TextButton::buttonColourId, C::accent);
+        addButton.setColour (TextButton::textColourOffId, juce::Colours::white);
+        addButton.onClick = [this] { owner.showAddPluginMenu (chain, &addButton); };
+        addAndMakeVisible (addButton);
+    }
+
+    void refresh()
+    {
+        list.rebuild();
+        resized();
+        repaint();
+    }
+
+    void pushMeters()
+    {
+        auto& engine = owner.getEngine();
+        inMeter.pushPeak (engine.takeInputPeak (chain));
+        outMeter.pushPeak (engine.takeOutputPeak (chain));
+    }
+
+    void paint (Graphics& g) override
+    {
+        auto& engine = owner.getEngine();
+        const auto inputs = engine.getNumInputChannels();
+        String title;
+
+        if (engine.getRoutingMode() == RoutingMode::split)
+            title = String::fromUTF8 ("INPUT ") + String (chain + 1) + String::fromUTF8 ("  \xe2\x86\x92  CHAIN");
+        else if (2 * chain + 1 < inputs)
+            title = "INPUTS " + String (2 * chain + 1) + " + " + String (2 * chain + 2) + "  (STEREO)";
+        else
+            title = "INPUT " + String (2 * chain + 1) + "  (MONO)";
+
+        auto label = getLocalBounds().removeFromTop (18);
+        g.setColour (C::textFaint);
+        g.setFont (Theme::font (11.5f, true));
+        g.drawText (title, label, Justification::centredLeft);
+
+        const auto n = engine.getNumSlots (chain);
+        if (n > 0)
+            g.drawText (String (n) + (n == 1 ? " plugin" : " plugins"), label, Justification::centredRight);
+
+        g.setColour (C::surface);
+        g.fillRoundedRectangle (meterPanel.toFloat(), Theme::radius);
+        g.setColour (C::border);
+        g.drawRoundedRectangle (meterPanel.toFloat().reduced (0.5f), Theme::radius, 1.0f);
+    }
+
+    void resized() override
+    {
+        auto area = getLocalBounds();
+        area.removeFromTop (18 + 8);
+
+        meterPanel = area.removeFromTop (58);
+        auto inner = meterPanel.reduced (14, 10);
+        inMeter.setBounds (inner.removeFromTop (19));
+        outMeter.setBounds (inner.removeFromBottom (19));
+        area.removeFromTop (12);
+
+        addButton.setBounds (area.removeFromBottom (42));
+        area.removeFromBottom (12);
+
+        viewport.setBounds (area);
+        list.setSize (viewport.getMaximumVisibleWidth(), area.getHeight());
+        list.updateSize();
+    }
+
+private:
+    MainComponent& owner;
+    int chain;
+    ChainList list;
+    Viewport viewport;
+    TextButton addButton;
+    LevelMeter inMeter, outMeter;
+    Rectangle<int> meterPanel;
+};
+
+//==============================================================================
+class ColumnsHolder : public Component
+{
+public:
+    explicit ColumnsHolder (MainComponent& o)
+    {
+        for (int c = 0; c < AudioEngine::maxChains; ++c)
+        {
+            columns[c] = std::make_unique<ChainColumn> (o, c);
+            addChildComponent (*columns[c]);
+        }
+    }
+
+    void refreshAll (int active)
+    {
+        for (int c = 0; c < AudioEngine::maxChains; ++c)
+        {
+            columns[c]->setVisible (c < active);
+
+            if (c < active)
+                columns[c]->refresh();
+        }
+    }
+
+    void layoutFor (int active, int columnWidth, int height)
+    {
+        const auto gap = 16;
+        setSize (active * columnWidth + (active - 1) * gap, height);
+
+        for (int c = 0; c < AudioEngine::maxChains; ++c)
+            columns[c]->setBounds (c * (columnWidth + gap), 0, columnWidth, height);
+    }
+
+    void pushMeters (int active)
+    {
+        for (int c = 0; c < active; ++c)
+            columns[c]->pushMeters();
+    }
+
+private:
+    std::unique_ptr<ChainColumn> columns[AudioEngine::maxChains];
+};
+
+//==============================================================================
+// Outputs
+//==============================================================================
+class OutputRow : public Component
+{
+public:
+    static constexpr int height = 78;
+
+    OutputRow (MainComponent& o, int id) : owner (o), routeId (id)
+    {
+        auto* route = owner.getEngine().findRoute (routeId);
+        const auto isCard = route != nullptr && route->isCard;
+
+        fill (leftBox,  route != nullptr ? route->sourceLeft.load()  : OutputRoute::sourceSilence);
+        fill (rightBox, route != nullptr ? route->sourceRight.load() : OutputRoute::sourceSilence);
+
+        leftBox.onChange  = [this] { chosen (true,  leftBox); };
+        rightBox.onChange = [this] { chosen (false, rightBox); };
+
+        powerButton.setClickingTogglesState (false);
+        powerButton.setFilledWhenOn (true);
+        powerButton.setToggleState (route != nullptr && route->enabled.load(), dontSendNotification);
+        powerButton.setTooltip ("Output on/off");
+        powerButton.onClick = [this]
+        {
+            auto& engine = owner.getEngine();
+
+            if (auto* r = engine.findRoute (routeId))
+            {
+                const auto on = ! r->enabled.load();
+                engine.setRouteEnabled (routeId, on);
+                powerButton.setToggleState (on, dontSendNotification);
+                repaint();
+            }
+        };
+
+        removeButton.setTooltip ("Remove this output");
+        removeButton.setHoverColour (C::danger);
+        removeButton.onClick = [safe = SafePointer<MainComponent> (&owner), id = routeId]
+        {
+            MessageManager::callAsync ([safe, id] { if (safe != nullptr) safe->removeRoute (id); });
+        };
+
+        deviceButton.setButtonText ("Device...");
+        deviceButton.setTooltip ("Choose the device (for example a virtual cable)");
+        deviceButton.onClick = [this] { owner.showRouteDeviceDialog (routeId); };
+        deviceButton.setVisible (! isCard);
+
+        for (auto* c : std::initializer_list<Component*> { &leftBox, &rightBox, &powerButton, &removeButton, &deviceButton })
+            addAndMakeVisible (c);
+
+        deviceButton.setVisible (! isCard);
+    }
+
+    void paint (Graphics& g) override
+    {
+        auto& engine = owner.getEngine();
+        auto* route = engine.findRoute (routeId);
+        auto bounds = getLocalBounds().toFloat().reduced (0.5f);
+
+        g.setColour (C::surface);
+        g.fillRoundedRectangle (bounds, Theme::radius);
+        g.setColour (C::border);
+        g.drawRoundedRectangle (bounds, Theme::radius, 1.0f);
+
+        if (route == nullptr)
+            return;
+
+        const auto on = route->enabled.load();
+        const auto name = engine.getRouteDeviceName (*route);
+
+        String title;
+        auto colour = on ? C::text : C::textDim;
+
+        if (route->isCard)
+        {
+            title = "Sound card outputs";
+            if (name.isNotEmpty())
+                title << String::fromUTF8 ("  \xc2\xb7  ") << name;
+        }
+        else if (name.isEmpty())
+        {
+            title = "Choose device...";
+            colour = C::warning;
+        }
+        else
+        {
+            title = name;
+        }
+
+        g.setColour (colour);
+        g.setFont (Theme::font (14.0f, true));
+        g.drawText (title, titleArea, Justification::centredLeft, true);
+
+        g.setColour (C::textFaint);
+        g.setFont (Theme::font (12.0f, true));
+        g.drawText ("L", labelL, Justification::centredLeft);
+        g.drawText ("R", labelR, Justification::centredLeft);
+    }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced (12, 8);
+        auto top = area.removeFromTop (32);
+
+        removeButton.setBounds (top.removeFromRight (32));
+        top.removeFromRight (2);
+        powerButton.setBounds (top.removeFromRight (32));
+        top.removeFromRight (6);
+
+        if (deviceButton.isVisible())
+        {
+            deviceButton.setBounds (top.removeFromRight (84).reduced (0, 2));
+            top.removeFromRight (8);
+        }
+
+        titleArea = top;
+
+        area.removeFromTop (6);
+        auto bottom = area.removeFromTop (28);
+        const auto half = (bottom.getWidth() - 16) / 2;
+
+        auto left = bottom.removeFromLeft (half);
+        bottom.removeFromLeft (16);
+        auto right = bottom;
+
+        labelL = left.removeFromLeft (16);
+        labelR = right.removeFromLeft (16);
+        leftBox.setBounds (left);
+        rightBox.setBounds (right);
+    }
+
+private:
+    void fill (ComboBox& box, int source)
+    {
+        box.clear (dontSendNotification);
+        box.addItem ("Silence", 1);
+        box.addItem ("Mix of all inputs", 2);
+        box.addSeparator();
+
+        const auto inputs = owner.getEngine().getNumInputChannels();
+        const auto count = jmax (inputs, source + 1);
+
+        for (int k = 0; k < count; ++k)
+        {
+            box.addItem ("Input " + String (k + 1), 10 + k);
+            if (k >= inputs)
+                box.setItemEnabled (10 + k, false);
+        }
+
+        box.setSelectedId (source == OutputRoute::sourceSilence ? 1 : source == OutputRoute::sourceMix ? 2 : 10 + source,
+                           dontSendNotification);
+    }
+
+    void chosen (bool left, ComboBox& box)
+    {
+        const auto id = box.getSelectedId();
+        const auto source = id == 1 ? OutputRoute::sourceSilence
+                          : id == 2 ? OutputRoute::sourceMix
+                                    : id - 10;
+        owner.getEngine().setRouteSource (routeId, left, source);
+    }
+
+    MainComponent& owner;
+    int routeId;
+    ComboBox leftBox, rightBox;
+    Theme::IconButton powerButton { "enabled", Theme::Icons::power() };
+    Theme::IconButton removeButton { "remove", Theme::Icons::cross() };
+    TextButton deviceButton;
+    Rectangle<int> titleArea, labelL, labelR;
+};
+
+class OutputsPanel : public Component
+{
+public:
+    static constexpr int headerHeight = 40;
+
+    explicit OutputsPanel (MainComponent& o) : owner (o)
+    {
+        addButton.setButtonText ("+ Add output");
+        addButton.setColour (TextButton::buttonColourId, C::accent);
+        addButton.setColour (TextButton::textColourOffId, juce::Colours::white);
+        addButton.setTooltip ("Send the processed audio to a virtual cable, another device or the sound card");
+        addButton.onClick = [this] { showAddMenu(); };
+        addAndMakeVisible (addButton);
+
+        viewport.setViewedComponent (&rowsHolder, false);
+        viewport.setScrollBarsShown (true, false);
+        viewport.setScrollBarThickness (8);
+        addAndMakeVisible (viewport);
+    }
+
+    void rebuild()
+    {
+        rows.clear();
+        auto& engine = owner.getEngine();
+
+        for (int i = 0; i < engine.getNumRoutes(); ++i)
+            if (auto* r = engine.getRoute (i))
+                rowsHolder.addAndMakeVisible (rows.add (new OutputRow (owner, r->id)));
+
+        layoutRows();
+        repaint();
+    }
+
+    void paint (Graphics& g) override
+    {
+        g.setColour (C::textFaint);
+        g.setFont (Theme::font (11.5f, true));
+        g.drawText ("OUTPUTS", 0, 0, 200, headerHeight - 6, Justification::centredLeft);
+
+        if (rows.isEmpty())
+        {
+            g.setColour (C::textDim);
+            g.setFont (Theme::font (13.0f));
+            g.drawFittedText ("No outputs yet. Press \"+ Add output\" to send audio to a virtual cable or the sound card.",
+                              getLocalBounds().withTrimmedTop (headerHeight).reduced (16, 0),
+                              Justification::centred, 3);
+        }
+    }
+
+    void resized() override
+    {
+        auto area = getLocalBounds();
+        auto header = area.removeFromTop (headerHeight).withTrimmedBottom (6);
+        addButton.setBounds (header.removeFromRight (120));
+        viewport.setBounds (area);
+        layoutRows();
+    }
+
+private:
+    void layoutRows()
+    {
+        const auto w = viewport.getMaximumVisibleWidth();
+        const auto n = rows.size();
+        const auto h = jmax (viewport.getHeight(), n * (OutputRow::height + 8));
+        rowsHolder.setSize (w, h);
+
+        for (int i = 0; i < n; ++i)
+            rows[i]->setBounds (0, i * (OutputRow::height + 8), w, OutputRow::height);
+    }
+
+    void showAddMenu()
+    {
+        auto& engine = owner.getEngine();
+
+        PopupMenu m;
+        m.addItem (1, "Virtual cable / other device...");
+        m.addItem (2, "Sound card outputs", ! engine.hasCardRoute());
+
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&addButton).withMinimumWidth (240)
+                                             .withPreferredPopupDirection (PopupMenu::Options::PopupDirection::upwards),
+            [safe = SafePointer<OutputsPanel> (this)] (int result)
+            {
+                if (safe == nullptr || result == 0)
+                    return;
+
+                auto& e = safe->owner.getEngine();
+
+                if (result == 1)
+                {
+                    const auto id = e.addDeviceRoute().id;
+                    safe->owner.showRouteDeviceDialog (id);
+                }
+                else
+                {
+                    e.addCardRoute();
+                }
+            });
+    }
+
+    MainComponent& owner;
+    TextButton addButton;
+    Viewport viewport;
+    Component rowsHolder;
+    OwnedArray<OutputRow> rows;
+};
+
+//==============================================================================
 // MainComponent
 //==============================================================================
 MainComponent::MainComponent (AudioEngine& e) : engine (e)
 {
-    for (int c = 0; c < AudioEngine::numChains; ++c)
-    {
-        chainLists[c] = std::make_unique<ChainList> (*this, c);
-        chainViewports[c].setViewedComponent (chainLists[c].get(), false);
-        chainViewports[c].setScrollBarsShown (true, false);
-        chainViewports[c].setScrollBarThickness (8);
-        addAndMakeVisible (chainViewports[c]);
+    columnsHolder = std::make_unique<ColumnsHolder> (*this);
+    columnsViewport.setViewedComponent (columnsHolder.get(), false);
+    columnsViewport.setScrollBarsShown (false, true);
+    columnsViewport.setScrollBarThickness (8);
+    addAndMakeVisible (columnsViewport);
 
-        addButtons[c].setColour (TextButton::buttonColourId, C::accent);
-        addButtons[c].setColour (TextButton::textColourOffId, juce::Colours::white);
-        addButtons[c].onClick = [this, c] { showAddPluginMenu (c); };
-        addAndMakeVisible (addButtons[c]);
-
-        columnInMeters[c].setLabel ("IN");
-        columnOutMeters[c].setLabel ("OUT");
-        addAndMakeVisible (columnInMeters[c]);
-        addAndMakeVisible (columnOutMeters[c]);
-    }
+    outputsPanel = std::make_unique<OutputsPanel> (*this);
+    addAndMakeVisible (*outputsPanel);
 
     masterButton.setFilledWhenOn (true);
     masterButton.setTooltip ("Turn the whole chain on/off");
@@ -584,28 +929,16 @@ MainComponent::MainComponent (AudioEngine& e) : engine (e)
     settingsButton.onClick = [this] { showSettings(); };
     addAndMakeVisible (settingsButton);
 
-    addAndMakeVisible (inputMeter);
-    addAndMakeVisible (outputMeter);
-
     stereoModeButton.setRadioGroupId (4711);
-    dualModeButton.setRadioGroupId (4711);
+    splitModeButton.setRadioGroupId (4711);
     stereoModeButton.setClickingTogglesState (true);
-    dualModeButton.setClickingTogglesState (true);
-    stereoModeButton.setTooltip ("Inputs 1+2 are one stereo signal with one chain");
-    dualModeButton.setTooltip ("Input 1 and input 2 are separate mono signals, each with its own chain");
+    splitModeButton.setClickingTogglesState (true);
+    stereoModeButton.setTooltip ("Inputs are linked in pairs (1+2, 3+4, ...): one stereo chain per pair");
+    splitModeButton.setTooltip ("Every input is its own mono signal with its own chain");
     stereoModeButton.onClick = [this] { if (stereoModeButton.getToggleState()) engine.setRoutingMode (RoutingMode::stereo); };
-    dualModeButton.onClick   = [this] { if (dualModeButton.getToggleState())   engine.setRoutingMode (RoutingMode::dualMono); };
+    splitModeButton.onClick  = [this] { if (splitModeButton.getToggleState())  engine.setRoutingMode (RoutingMode::split); };
     addAndMakeVisible (stereoModeButton);
-    addAndMakeVisible (dualModeButton);
-
-    outputModeBox.addItem ("Separate outputs", 1);
-    outputModeBox.addItem ("Merge A + B", 2);
-    outputModeBox.setTooltip ("Separate: A goes to output 1, B to output 2.  Merge: A and B are mixed and sent to both outputs");
-    outputModeBox.onChange = [this]
-    {
-        engine.setOutputMode (outputModeBox.getSelectedId() == 2 ? OutputMode::merged : OutputMode::separate);
-    };
-    addAndMakeVisible (outputModeBox);
+    addAndMakeVisible (splitModeButton);
 
     manageButton.setTooltip ("Scan for plugins and manage the plugin library");
     manageButton.onClick = [this] { showPluginManager(); };
@@ -614,13 +947,14 @@ MainComponent::MainComponent (AudioEngine& e) : engine (e)
     engine.onSlotWillBeRemoved = [this] (int uid) { editorWindows.close (uid); };
     engine.addChangeListener (this);
 
-    for (auto& list : chainLists)
-        list->rebuild();
-
     shownMode = engine.getRoutingMode();
+    shownChains = engine.getNumActiveChains();
+    columnsHolder->refreshAll (shownChains);
+    outputsPanel->rebuild();
     updateModeControls();
     refreshStatus();
-    setSize (shownMode == RoutingMode::dualMono ? 820 : 460, 640);
+    setSize (900, 860);
+    layoutColumns();
     startTimerHz (30);
 }
 
@@ -631,6 +965,10 @@ MainComponent::~MainComponent()
     engine.onSlotWillBeRemoved = nullptr;
     editorWindows.closeAll();
 
+    for (auto& d : routeDialogs)
+        if (d.window != nullptr)
+            delete d.window.getComponent();
+
     if (pluginManagerWindow != nullptr)
         delete pluginManagerWindow.getComponent();
     if (settingsWindow != nullptr)
@@ -639,24 +977,9 @@ MainComponent::~MainComponent()
 
 void MainComponent::updateModeControls()
 {
-    const auto dual = engine.getRoutingMode() == RoutingMode::dualMono;
-
-    stereoModeButton.setToggleState (! dual, dontSendNotification);
-    dualModeButton.setToggleState (dual, dontSendNotification);
-    outputModeBox.setSelectedId (engine.getOutputMode() == OutputMode::merged ? 2 : 1, dontSendNotification);
-    outputModeBox.setVisible (dual);
-    inputMeter.setVisible (! dual);
-    outputMeter.setVisible (! dual);
-
-    for (int c = 0; c < AudioEngine::numChains; ++c)
-    {
-        const auto active = c < engine.getNumActiveChains();
-        chainViewports[c].setVisible (active);
-        addButtons[c].setVisible (active);
-        columnInMeters[c].setVisible (dual && active);
-        columnOutMeters[c].setVisible (dual && active);
-        addButtons[c].setButtonText (dual ? (c == 0 ? "Add plugin to A" : "Add plugin to B") : "Add plugin");
-    }
+    const auto split = engine.getRoutingMode() == RoutingMode::split;
+    stereoModeButton.setToggleState (! split, dontSendNotification);
+    splitModeButton.setToggleState (split, dontSendNotification);
 }
 
 void MainComponent::paint (Graphics& g)
@@ -665,13 +988,11 @@ void MainComponent::paint (Graphics& g)
 
     auto area = getLocalBounds().reduced (20, 0);
 
-    // Header
     auto header = area.removeFromTop (72).withTrimmedTop (18);
     header.removeFromRight (2 * 38 + 8);
     g.setColour (C::text);
     g.setFont (Theme::font (19.0f, true));
-    g.drawText (engine.getRoutingMode() == RoutingMode::dualMono ? "Dual mono chains" : "Effect chain",
-                header.removeFromTop (26), Justification::centredLeft);
+    g.drawText ("Effect chains", header.removeFromTop (26), Justification::centredLeft);
 
     auto statusArea = header.removeFromTop (20);
     g.setColour (statusIsWarning ? C::warning : (engine.isMasterBypassed() ? C::textFaint : C::active));
@@ -681,158 +1002,62 @@ void MainComponent::paint (Graphics& g)
     g.setFont (Theme::font (12.5f));
     g.drawText (statusText, statusArea, Justification::centredLeft, true);
 
-    // Meter panels: one for the stereo signal, or one per channel in dual-mono mode
-    const auto drawPanel = [&g] (Rectangle<float> panel)
-    {
-        g.setColour (C::surface);
-        g.fillRoundedRectangle (panel, Theme::radius);
-        g.setColour (C::border);
-        g.drawRoundedRectangle (panel.reduced (0.5f), Theme::radius, 1.0f);
-    };
-
-    if (engine.getRoutingMode() == RoutingMode::dualMono)
-    {
-        for (int c = 0; c < engine.getNumActiveChains(); ++c)
-            drawPanel (columnMeterBounds[c].toFloat());
-    }
-    else
-    {
-        drawPanel (inputMeter.getBounds().getUnion (outputMeter.getBounds()).expanded (14, 10).toFloat());
-    }
-
-    // Column labels
-    g.setFont (Theme::font (11.5f, true));
-
-    for (int c = 0; c < engine.getNumActiveChains(); ++c)
-    {
-        auto label = columnLabelBounds[c];
-        const auto n = engine.getNumSlots (c);
-
-        g.setColour (C::textFaint);
-        g.drawText (engine.getRoutingMode() == RoutingMode::dualMono
-                        ? String::fromUTF8 (c == 0 ? "INPUT 1  \xe2\x86\x92  CHAIN A" : "INPUT 2  \xe2\x86\x92  CHAIN B")
-                        : String ("SIGNAL CHAIN"),
-                    label, Justification::centredLeft);
-
-        if (n > 0)
-            g.drawText (String (n) + (n == 1 ? " plugin" : " plugins"), label, Justification::centredRight);
-    }
-
-    // Footer separator
     g.setColour (C::border.withAlpha (0.6f));
-    g.fillRect (0, getHeight() - 76, getWidth(), 1);
+    g.fillRect (20, outputsPanel->getY() - 8, getWidth() - 40, 1);
 }
 
 void MainComponent::resized()
 {
     auto area = getLocalBounds().reduced (20, 0);
-    const auto dual = engine.getRoutingMode() == RoutingMode::dualMono;
 
     auto header = area.removeFromTop (72).withTrimmedTop (18).removeFromTop (38);
     settingsButton.setBounds (header.removeFromRight (38));
     header.removeFromRight (8);
     masterButton.setBounds (header.removeFromRight (38));
 
-    if (! dual)
-    {
-        area.removeFromTop (14);
-        auto meters = area.removeFromTop (58).reduced (14, 10);
-        inputMeter.setBounds (meters.removeFromTop (19));
-        outputMeter.setBounds (meters.removeFromBottom (19));
-    }
-
-    // Mode row
-    area.removeFromTop (12);
+    area.removeFromTop (6);
     auto modeRow = area.removeFromTop (34);
     stereoModeButton.setBounds (modeRow.removeFromLeft (84));
     modeRow.removeFromLeft (6);
-    dualModeButton.setBounds (modeRow.removeFromLeft (100));
+    splitModeButton.setBounds (modeRow.removeFromLeft (130));
     manageButton.setBounds (modeRow.removeFromRight (96));
-    modeRow.removeFromRight (10);
-    if (dual)
-        outputModeBox.setBounds (modeRow.removeFromRight (jmin (260, modeRow.getWidth() - 10)));
 
-    // Columns
+    area.removeFromBottom (16);
+    outputsPanel->setBounds (area.removeFromBottom (232));
+    area.removeFromBottom (16);
     area.removeFromTop (14);
-    auto labelRow = area.removeFromTop (18);
-    area.removeFromTop (10);
 
-    auto footer = area.removeFromBottom (76).withSizeKeepingCentre (area.getWidth(), 42);
-    area.removeFromBottom (12);
+    columnsViewport.setBounds (area);
+    layoutColumns();
+}
 
-    const auto columns = engine.getNumActiveChains();
-    const auto columnGap = 16;
-    const auto columnW = (area.getWidth() - columnGap * (columns - 1)) / columns;
+void MainComponent::layoutColumns()
+{
+    const auto n = jmax (1, engine.getNumActiveChains());
+    const auto width = columnsViewport.getMaximumVisibleWidth();
+    const auto height = columnsViewport.getMaximumVisibleHeight();
+    const auto gap = 16;
+    const auto columnW = n == 1 ? width : jmax (300, (width - gap * (n - 1)) / n);
 
-    for (int c = 0; c < AudioEngine::numChains; ++c)
-    {
-        if (c >= columns)
-        {
-            columnLabelBounds[c] = {};
-            continue;
-        }
-
-        const auto x = area.getX() + c * (columnW + columnGap);
-        columnLabelBounds[c] = labelRow.withX (x).withWidth (columnW);
-        addButtons[c].setBounds (footer.withX (x).withWidth (columnW));
-
-        auto column = area.withX (x).withWidth (columnW);
-
-        if (dual)
-        {
-            auto panel = column.removeFromTop (58);
-            columnMeterBounds[c] = panel;
-            auto inner = panel.reduced (14, 10);
-            columnInMeters[c].setBounds (inner.removeFromTop (19));
-            columnOutMeters[c].setBounds (inner.removeFromBottom (19));
-            column.removeFromTop (12);
-        }
-        chainViewports[c].setBounds (column.withTrimmedRight (-10)); // room for the scrollbar
-        chainLists[c]->setSize (column.getWidth() - (chainViewports[c].canScrollVertically() ? 2 : 0), column.getHeight());
-        chainLists[c]->updateSize();
-    }
+    columnsHolder->layoutFor (n, columnW, height);
 }
 
 void MainComponent::changeListenerCallback (ChangeBroadcaster*)
 {
-    const auto mode = engine.getRoutingMode();
-
-    if (mode != shownMode)
-    {
-        shownMode = mode;
-
-        // Two columns need more room.
-        if (mode == RoutingMode::dualMono)
-            if (auto* top = getTopLevelComponent())
-                if (top->getWidth() < 820)
-                    top->setSize (820, top->getHeight());
-    }
+    shownMode = engine.getRoutingMode();
+    shownChains = engine.getNumActiveChains();
 
     updateModeControls();
-
-    for (auto& list : chainLists)
-        list->rebuild();
-
+    columnsHolder->refreshAll (shownChains);
+    layoutColumns();
+    outputsPanel->rebuild();
     refreshStatus();
-    resized();
     repaint();
 }
 
 void MainComponent::timerCallback()
 {
-    if (engine.getRoutingMode() == RoutingMode::dualMono)
-    {
-        for (int c = 0; c < AudioEngine::numChains; ++c)
-        {
-            columnInMeters[c].pushPeak (engine.takeInputPeak (c));
-            columnOutMeters[c].pushPeak (engine.takeOutputPeak (c));
-        }
-    }
-    else
-    {
-        inputMeter.pushPeak (engine.takeInputPeak (0));
-        outputMeter.pushPeak (engine.takeOutputPeak (0));
-    }
+    columnsHolder->pushMeters (engine.getNumActiveChains());
 }
 
 void MainComponent::refreshStatus()
@@ -852,27 +1077,17 @@ void MainComponent::refreshStatus()
     const auto sr = device->getCurrentSampleRate();
     const auto bs = device->getCurrentBufferSizeSamples();
     const auto ms = [sr] (int samples) { return String ((double) samples * 1000.0 / sr, 1) + " ms"; };
+    const auto inputs = engine.getNumInputChannels();
 
     statusText = engine.isMasterBypassed() ? String::fromUTF8 ("Bypassed  \xc2\xb7  ") : String();
-    statusText << String (sr / 1000.0, std::fmod (sr, 1000.0) < 0.5 ? 0 : 1) << String::fromUTF8 (" kHz  \xc2\xb7  ")
+    statusText << inputs << (inputs == 1 ? " input" : " inputs") << String::fromUTF8 ("  \xc2\xb7  ")
+               << String (sr / 1000.0, std::fmod (sr, 1000.0) < 0.5 ? 0 : 1) << String::fromUTF8 (" kHz  \xc2\xb7  ")
                << bs << " smp (" << ms (bs) << ")";
-
-    if (engine.isExternalOutputEnabled())
-    {
-        const auto name = engine.getExternalOutputName();
-
-        if (name.isEmpty())
-        {
-            statusText = "Pick the output device (virtual cable) in settings";
-            statusIsWarning = true;
-            return;
-        }
-
-        statusText << String::fromUTF8 ("  \xc2\xb7  out: ") << name;
-    }
 
     if (const auto lat = engine.getChainLatencySamples(); lat > 0)
         statusText << String::fromUTF8 ("  \xc2\xb7  +") << ms (lat) << " plugins";
+
+    repaint();
 }
 
 //==============================================================================
@@ -884,7 +1099,7 @@ void MainComponent::openEditor (int uid)
             editorWindows.show (*slot);
 }
 
-void MainComponent::showAddPluginMenu (int chain)
+void MainComponent::showAddPluginMenu (int chain, Component* target)
 {
     auto all = engine.getKnownPlugins().getTypes();
     Array<PluginDescription> effects;
@@ -906,8 +1121,8 @@ void MainComponent::showAddPluginMenu (int chain)
         menu.addItem (1, "Scan for more plugins...");
     }
 
-    menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&addButtons[chain])
-                                            .withMinimumWidth (addButtons[chain].getWidth())
+    menu.showMenuAsync (PopupMenu::Options().withTargetComponent (target)
+                                            .withMinimumWidth (target->getWidth())
                                             .withMaximumNumColumns (1)
                                             .withPreferredPopupDirection (PopupMenu::Options::PopupDirection::upwards),
         [safe = SafePointer<MainComponent> (this), effects, chain] (int result)
@@ -965,4 +1180,59 @@ void MainComponent::showSettings()
         settingsWindow->setTitleBarHeight (36);
         settingsWindow->setResizeLimits (480, 360, 1200, 1400);
     }
+}
+
+void MainComponent::showRouteDeviceDialog (int routeId)
+{
+    routeDialogs.erase (std::remove_if (routeDialogs.begin(), routeDialogs.end(),
+                                        [] (const RouteDialog& d) { return d.window == nullptr; }),
+                        routeDialogs.end());
+
+    for (auto& d : routeDialogs)
+    {
+        if (d.routeId == routeId)
+        {
+            d.window->toFront (true);
+            return;
+        }
+    }
+
+    auto* route = engine.findRoute (routeId);
+    if (route == nullptr || route->manager == nullptr)
+        return;
+
+    auto* selector = new AudioDeviceSelectorComponent (*route->manager, 0, 0, 0, 2, false, false, true, false);
+    selector->setSize (520, 420);
+
+    DialogWindow::LaunchOptions o;
+    o.content.setOwned (selector);
+    o.dialogTitle = "Output device (for example CABLE Input)";
+    o.componentToCentreAround = this;
+    o.dialogBackgroundColour = C::background;
+    o.escapeKeyTriggersCloseButton = true;
+    o.useNativeTitleBar = false;
+    o.resizable = false;
+
+    if (auto* window = o.launchAsync())
+    {
+        window->setTitleBarHeight (36);
+        routeDialogs.push_back ({ routeId, window });
+    }
+}
+
+void MainComponent::closeRouteDialog (int routeId)
+{
+    for (auto& d : routeDialogs)
+        if (d.routeId == routeId && d.window != nullptr)
+            delete d.window.getComponent();
+
+    routeDialogs.erase (std::remove_if (routeDialogs.begin(), routeDialogs.end(),
+                                        [routeId] (const RouteDialog& d) { return d.routeId == routeId; }),
+                        routeDialogs.end());
+}
+
+void MainComponent::removeRoute (int routeId)
+{
+    closeRouteDialog (routeId);    // its selector refers to the route's device manager
+    engine.removeRoute (routeId);
 }

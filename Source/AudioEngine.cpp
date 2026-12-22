@@ -4,12 +4,16 @@ using namespace juce;
 
 namespace
 {
-    constexpr auto chainKey        = "chain";
-    constexpr auto chainBKey       = "chainB";
     constexpr auto pluginListKey   = "pluginList";
     constexpr auto audioDeviceKey  = "audioDeviceState";
-    constexpr auto outputDeviceKey = "outputDeviceState";
+    constexpr auto routesKey       = "outputRoutes";
     constexpr int ioChannels       = 2;
+
+    String chainKeyFor (int index)
+    {
+        // The first two keys are the ones used by earlier versions.
+        return index == 0 ? "chain" : index == 1 ? "chainB" : "chain" + String (index);
+    }
 
     bool tryLayout (AudioPluginInstance& p, const AudioChannelSet& set)
     {
@@ -24,7 +28,7 @@ namespace
         return p.checkBusesLayoutSupported (layout) && p.setBusesLayout (layout);
     }
 
-    /** Asks for mono (in dual-mono mode) or stereo, falling back to stereo if mono isn't supported. */
+    /** Asks for mono (in split mode) or stereo, falling back to stereo if mono isn't supported. */
     void applyChannelLayout (AudioPluginInstance& p, bool preferMono)
     {
         if (preferMono && tryLayout (p, AudioChannelSet::mono()))
@@ -50,10 +54,13 @@ AudioEngine::AudioEngine (PropertiesFile& s) : settings (s)
     knownPlugins.addChangeListener (this);
 
     workBuffer.setSize (maxChannels, currentBlockSize);
-    resultBuffer.setSize (2, currentBlockSize);
+    resultBuffer.setSize (maxChains, currentBlockSize);
+    mixBuffer.setSize (1, currentBlockSize);
+    silenceBuffer.setSize (1, currentBlockSize);
+    silenceBuffer.clear();
 
     auto savedDevice = settings.getXmlValue (audioDeviceKey);
-    const auto error = deviceManager.initialise (ioChannels, ioChannels, savedDevice.get(), true);
+    const auto error = deviceManager.initialise (maxChains, ioChannels, savedDevice.get(), true);
     if (error.isNotEmpty())
         Logger::writeToLog ("Audio device error: " + error);
 
@@ -79,20 +86,14 @@ AudioEngine::AudioEngine (PropertiesFile& s) : settings (s)
     {
         currentSampleRate = device->getCurrentSampleRate();
         currentBlockSize  = device->getCurrentBufferSizeSamples();
+        numInputChannels  = jmax (1, device->getActiveInputChannels().countNumberOfSetBits());
     }
 
     loadState();
+    loadRoutes();
 
     deviceManager.addAudioCallback (this);
     deviceManager.addChangeListener (this);
-
-    monitorMain = settings.getBoolValue ("monitorMainOutput", false);
-    outputManager.addAudioCallback (&bridge);
-    outputManager.addChangeListener (this);
-    bridge.setSourceFormat (currentSampleRate, currentBlockSize);
-
-    if (settings.getBoolValue ("externalOutput", false))
-        setExternalOutputEnabled (true);
 
     startTimer (60 * 1000); // periodic autosave of plugin parameters
 }
@@ -102,14 +103,19 @@ AudioEngine::~AudioEngine()
     stopTimer();
     saveState();
 
-    outputManager.removeChangeListener (this);
-    outputManager.removeAudioCallback (&bridge);
-    outputManager.closeAudioDevice();
-
     deviceManager.removeChangeListener (this);
     deviceManager.removeAudioCallback (this);
     deviceManager.closeAudioDevice();
     knownPlugins.removeChangeListener (this);
+
+    {
+        const SpinLock::ScopedLockType lock (routeLock);
+        audioRoutes.clear();
+    }
+
+    for (auto& r : routes)
+        shutdownRoute (*r);
+    routes.clear();
 
     {
         const SpinLock::ScopedLockType lock (chainLock);
@@ -129,12 +135,12 @@ File AudioEngine::getDeadMansPedalFile() const
 //==============================================================================
 int AudioEngine::getNumSlots (int chain) const noexcept
 {
-    return isPositiveAndBelow (chain, numChains) ? (int) chains[chain].slots.size() : 0;
+    return isPositiveAndBelow (chain, maxChains) ? (int) chains[chain].slots.size() : 0;
 }
 
 PluginSlot* AudioEngine::getSlot (int index, int chain) const
 {
-    if (! isPositiveAndBelow (chain, numChains))
+    if (! isPositiveAndBelow (chain, maxChains))
         return nullptr;
 
     auto& list = chains[chain].slots;
@@ -143,7 +149,7 @@ PluginSlot* AudioEngine::getSlot (int index, int chain) const
 
 bool AudioEngine::findSlot (int uid, int& chain, int& index) const
 {
-    for (int c = 0; c < numChains; ++c)
+    for (int c = 0; c < maxChains; ++c)
     {
         for (size_t i = 0; i < chains[c].slots.size(); ++i)
         {
@@ -202,15 +208,15 @@ void AudioEngine::reconfigureAllPlugins()
 
 void AudioEngine::publishChains()
 {
-    std::vector<std::shared_ptr<PluginSlot>> copies[numChains];
+    std::vector<std::shared_ptr<PluginSlot>> copies[maxChains];
 
-    for (int c = 0; c < numChains; ++c)
+    for (int c = 0; c < maxChains; ++c)
         copies[c] = chains[c].slots; // allocate outside the lock
 
     {
         const SpinLock::ScopedLockType lock (chainLock);
 
-        for (int c = 0; c < numChains; ++c)
+        for (int c = 0; c < maxChains; ++c)
             std::swap (chains[c].audioSlots, copies[c]);
     }
 
@@ -228,7 +234,7 @@ void AudioEngine::publishChains()
 
 void AudioEngine::addPlugin (const PluginDescription& desc, int chain, std::function<void (const String&)> onDone)
 {
-    chain = jlimit (0, numChains - 1, chain);
+    chain = jlimit (0, maxChains - 1, chain);
     std::weak_ptr<bool> alive = aliveFlag;
 
     formatManager.createPluginInstanceAsync (desc, currentSampleRate, currentBlockSize,
@@ -273,7 +279,7 @@ void AudioEngine::removePlugin (int uid)
 
 void AudioEngine::movePlugin (int chain, int fromIndex, int toIndex)
 {
-    if (! isPositiveAndBelow (chain, numChains))
+    if (! isPositiveAndBelow (chain, maxChains))
         return;
 
     auto& list = chains[chain].slots;
@@ -323,57 +329,8 @@ void AudioEngine::setRoutingMode (RoutingMode newMode)
     // the plugins are then moved to mono/stereo layouts in the background.
     reconfigureAllPlugins();
 
-    settings.setValue ("routingMode", (int) newMode);
     saveState();
     sendChangeMessage();
-}
-
-void AudioEngine::setOutputMode (OutputMode newMode)
-{
-    if (outputMode.exchange ((int) newMode) == (int) newMode)
-        return;
-
-    settings.setValue ("outputMode", (int) newMode);
-    settings.saveIfNeeded();
-    sendChangeMessage();
-}
-
-void AudioEngine::setExternalOutputEnabled (bool shouldBeEnabled)
-{
-    settings.setValue ("externalOutput", shouldBeEnabled);
-    settings.saveIfNeeded();
-
-    if (shouldBeEnabled)
-    {
-        auto saved = settings.getXmlValue (outputDeviceKey);
-        outputManager.initialise (0, 2, saved.get(), false);   // nothing opens until a device was chosen
-        bridge.setActive (true);
-    }
-    else
-    {
-        bridge.setActive (false);
-        outputManager.closeAudioDevice();
-    }
-
-    sendChangeMessage();
-}
-
-String AudioEngine::getExternalOutputName() const
-{
-    if (! bridge.isActive())
-        return {};
-
-    if (auto* device = outputManager.getCurrentAudioDevice())
-        return device->getName();
-
-    return {};
-}
-
-void AudioEngine::setMonitorMainOutput (bool shouldMonitor)
-{
-    monitorMain = shouldMonitor;
-    settings.setValue ("monitorMainOutput", shouldMonitor);
-    settings.saveIfNeeded();
 }
 
 int AudioEngine::getChainLatencySamples() const
@@ -392,6 +349,234 @@ int AudioEngine::getChainLatencySamples() const
     }
 
     return worst;
+}
+
+//==============================================================================
+// Output routes
+//==============================================================================
+std::shared_ptr<OutputRoute> AudioEngine::createRoute (bool isCard, const XmlElement* deviceState)
+{
+    auto route = std::make_shared<OutputRoute>();
+    route->id = nextRouteId++;
+    route->isCard = isCard;
+
+    if (! isCard)
+    {
+        route->manager = std::make_unique<AudioDeviceManager>();
+        route->manager->addAudioCallback (&route->bridge);
+        route->manager->addChangeListener (this);
+        route->manager->initialise (0, ioChannels, deviceState, false);   // nothing opens until a device is chosen
+        route->bridge.setSourceFormat (currentSampleRate, currentBlockSize);
+        route->bridge.setActive (true);
+    }
+
+    return route;
+}
+
+void AudioEngine::shutdownRoute (OutputRoute& route)
+{
+    route.bridge.setActive (false);
+
+    if (route.manager != nullptr)
+    {
+        route.manager->removeChangeListener (this);
+        route.manager->removeAudioCallback (&route.bridge);
+        route.manager->closeAudioDevice();
+    }
+}
+
+void AudioEngine::publishRoutes()
+{
+    auto copy = routes; // allocate outside the lock
+
+    {
+        const SpinLock::ScopedLockType lock (routeLock);
+        std::swap (audioRoutes, copy);
+    }
+
+    copy.clear();   // the old audio view is released here, on the message thread
+}
+
+OutputRoute* AudioEngine::getRoute (int index) const
+{
+    return isPositiveAndBelow (index, (int) routes.size()) ? routes[(size_t) index].get() : nullptr;
+}
+
+OutputRoute* AudioEngine::findRoute (int routeId) const
+{
+    for (auto& r : routes)
+        if (r->id == routeId)
+            return r.get();
+
+    return nullptr;
+}
+
+bool AudioEngine::hasCardRoute() const
+{
+    for (auto& r : routes)
+        if (r->isCard)
+            return true;
+
+    return false;
+}
+
+OutputRoute& AudioEngine::addDeviceRoute()
+{
+    int deviceRoutes = 0;
+    for (auto& r : routes)
+        deviceRoutes += r->isCard ? 0 : 1;
+
+    auto route = createRoute (false, nullptr);
+
+    // A sensible start: each new output takes the next input, as mono.
+    const auto source = deviceRoutes % getNumInputChannels();
+    route->sourceLeft = source;
+    route->sourceRight = source;
+
+    routes.push_back (route);
+    publishRoutes();
+    saveState();
+    sendChangeMessage();
+    return *route;
+}
+
+void AudioEngine::addCardRoute()
+{
+    if (hasCardRoute())
+        return;
+
+    auto route = createRoute (true, nullptr);
+    route->sourceLeft = 0;
+    route->sourceRight = jmin (1, getNumInputChannels() - 1);
+
+    routes.insert (routes.begin(), route);
+    publishRoutes();
+    saveState();
+    sendChangeMessage();
+}
+
+void AudioEngine::removeRoute (int routeId)
+{
+    for (size_t i = 0; i < routes.size(); ++i)
+    {
+        if (routes[i]->id != routeId)
+            continue;
+
+        auto doomed = routes[i];
+        routes.erase (routes.begin() + (int) i);
+        publishRoutes();            // after this the audio thread no longer touches the route
+        shutdownRoute (*doomed);
+        doomed.reset();
+
+        saveState();
+        sendChangeMessage();
+        return;
+    }
+}
+
+void AudioEngine::setRouteSource (int routeId, bool leftChannel, int source)
+{
+    if (auto* r = findRoute (routeId))
+    {
+        (leftChannel ? r->sourceLeft : r->sourceRight) = source;
+        saveState();
+    }
+}
+
+void AudioEngine::setRouteEnabled (int routeId, bool shouldBeEnabled)
+{
+    if (auto* r = findRoute (routeId))
+    {
+        r->enabled = shouldBeEnabled;
+
+        if (! r->isCard)
+            r->bridge.setActive (shouldBeEnabled);
+
+        saveState();
+    }
+}
+
+String AudioEngine::getRouteDeviceName (const OutputRoute& route) const
+{
+    if (route.isCard)
+    {
+        if (auto* device = deviceManager.getCurrentAudioDevice())
+            return device->getName();
+
+        return {};
+    }
+
+    if (route.manager != nullptr)
+        if (auto* device = route.manager->getCurrentAudioDevice())
+            return device->getName();
+
+    return {};
+}
+
+std::unique_ptr<XmlElement> AudioEngine::createRoutesXml() const
+{
+    auto xml = std::make_unique<XmlElement> ("ROUTES");
+
+    for (auto& r : routes)
+    {
+        auto* e = xml->createNewChildElement ("ROUTE");
+        e->setAttribute ("card", r->isCard);
+        e->setAttribute ("enabled", r->enabled.load());
+        e->setAttribute ("srcL", r->sourceLeft.load());
+        e->setAttribute ("srcR", r->sourceRight.load());
+
+        if (r->manager != nullptr)
+            if (auto state = r->manager->createStateXml())
+                e->addChildElement (state.release());
+    }
+
+    return xml;
+}
+
+void AudioEngine::loadRoutes()
+{
+    if (auto xml = settings.getXmlValue (routesKey))
+    {
+        for (auto* e : xml->getChildWithTagNameIterator ("ROUTE"))
+        {
+            auto route = createRoute (e->getBoolAttribute ("card"), e->getChildByName ("DEVICESETUP"));
+            route->enabled = e->getBoolAttribute ("enabled", true);
+            route->sourceLeft = e->getIntAttribute ("srcL", 0);
+            route->sourceRight = e->getIntAttribute ("srcR", 1);
+
+            if (! route->isCard)
+                route->bridge.setActive (route->enabled.load());
+
+            routes.push_back (std::move (route));
+        }
+    }
+    else
+    {
+        // First start of this version. Carry over what earlier versions had configured:
+        // the sound card outputs, optionally plus one separate output device.
+        const auto external = settings.getBoolValue ("externalOutput", false);
+        const auto monitor  = settings.getBoolValue ("monitorMainOutput", false);
+        const auto merged   = settings.getIntValue ("outputMode", 0) == 1;
+        const auto left     = merged ? OutputRoute::sourceMix : 0;
+        const auto right    = merged ? OutputRoute::sourceMix : 1;
+
+        auto card = createRoute (true, nullptr);
+        card->enabled = ! external || monitor;
+        card->sourceLeft = left;
+        card->sourceRight = right;
+        routes.push_back (std::move (card));
+
+        if (external)
+        {
+            auto oldState = settings.getXmlValue ("outputDeviceState");
+            auto device = createRoute (false, oldState.get());
+            device->sourceLeft = left;
+            device->sourceRight = right;
+            routes.push_back (std::move (device));
+        }
+    }
+
+    publishRoutes();
 }
 
 //==============================================================================
@@ -420,14 +605,21 @@ std::unique_ptr<XmlElement> AudioEngine::createChainXml (const Chain& chain, con
 
 void AudioEngine::saveState()
 {
-    auto a = createChainXml (chains[0], "LIGHTHOST_CHAIN");
-    auto b = createChainXml (chains[1], "LIGHTHOST_CHAIN_B");
+    for (int c = 0; c < maxChains; ++c)
+    {
+        // Chains that were never used are not written at all.
+        if (chains[c].slots.empty() && settings.getXmlValue (chainKeyFor (c)) == nullptr)
+            continue;
 
-    settings.setValue (chainKey, a.get());
-    settings.setValue (chainBKey, b.get());
+        auto xml = createChainXml (chains[c], "LIGHTHOST_CHAIN");
+        settings.setValue (chainKeyFor (c), xml.get());
+    }
+
+    auto routesXml = createRoutesXml();
+    settings.setValue (routesKey, routesXml.get());
+
     settings.setValue ("masterBypass", masterBypass.load());
     settings.setValue ("routingMode", routingMode.load());
-    settings.setValue ("outputMode", outputMode.load());
     settings.saveIfNeeded();
 }
 
@@ -481,14 +673,11 @@ void AudioEngine::loadState()
     const ScopedValueSetter<bool> loading (isLoadingState, true);
 
     masterBypass = settings.getBoolValue ("masterBypass", false);
-    routingMode  = jlimit (0, 1, settings.getIntValue ("routingMode", (int) RoutingMode::stereo));
-    outputMode   = jlimit (0, 1, settings.getIntValue ("outputMode", (int) OutputMode::separate));
+    routingMode  = jlimit (0, 1, settings.getIntValue ("routingMode", (int) RoutingMode::split));
 
-    if (auto xml = settings.getXmlValue (chainKey))
-        loadChain (*xml, chains[0]);
-
-    if (auto xml = settings.getXmlValue (chainBKey))
-        loadChain (*xml, chains[1]);
+    for (int c = 0; c < maxChains; ++c)
+        if (auto xml = settings.getXmlValue (chainKeyFor (c)))
+            loadChain (*xml, chains[c]);
 
     publishChains();
 }
@@ -499,16 +688,35 @@ void AudioEngine::audioDeviceAboutToStart (AudioIODevice* device)
     currentSampleRate = device->getCurrentSampleRate();
     currentBlockSize  = jmax (1, device->getCurrentBufferSizeSamples());
 
-    const SpinLock::ScopedLockType lock (chainLock);
-    workBuffer.setSize (maxChannels, currentBlockSize, false, false, true);
-    resultBuffer.setSize (2, currentBlockSize, false, false, true);
-    midiBuffer.ensureSize (256);
-    bridge.setSourceFormat (currentSampleRate, currentBlockSize);
+    const auto activeInputs = jmax (1, device->getActiveInputChannels().countNumberOfSetBits());
+    const auto inputsChanged = numInputChannels.exchange (activeInputs) != activeInputs;
 
-    for (auto& c : chains)
-        for (auto& s : c.audioSlots)
-            if (s->isLoaded())
-                applyLayoutAndPrepare (*s->instance);
+    {
+        const SpinLock::ScopedLockType lock (chainLock);
+        workBuffer.setSize (maxChannels, currentBlockSize, false, false, true);
+        resultBuffer.setSize (maxChains, currentBlockSize, false, false, true);
+        mixBuffer.setSize (1, currentBlockSize, false, false, true);
+        silenceBuffer.setSize (1, currentBlockSize, false, false, true);
+        silenceBuffer.clear();
+        midiBuffer.ensureSize (256);
+
+        for (auto& c : chains)
+            for (auto& s : c.audioSlots)
+                if (s->isLoaded())
+                    applyLayoutAndPrepare (*s->instance);
+    }
+
+    {
+        const SpinLock::ScopedLockType lock (routeLock);
+
+        for (auto& r : audioRoutes)
+            if (! r->isCard)
+                r->bridge.setSourceFormat (currentSampleRate, currentBlockSize);
+    }
+
+    if (inputsChanged)
+        MessageManager::callAsync ([alive = std::weak_ptr<bool> (aliveFlag), this]
+                                   { if (! alive.expired()) sendChangeMessage(); });
 }
 
 void AudioEngine::audioDeviceStopped()
@@ -526,7 +734,8 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputs, 
                                                     const AudioIODeviceCallbackContext&)
 {
     const ScopedNoDenormals noDenormals;
-    const auto chunk = jmin (workBuffer.getNumSamples(), resultBuffer.getNumSamples());
+    const auto chunk = jmin (workBuffer.getNumSamples(), resultBuffer.getNumSamples(),
+                             mixBuffer.getNumSamples(), silenceBuffer.getNumSamples());
 
     for (int offset = 0; offset < numSamples; offset += chunk)
         processChunk (inputs, numInputs, outputs, numOutputs, offset, jmin (chunk, numSamples - offset));
@@ -573,97 +782,131 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
                                 int numOutputs, int offset, int n) noexcept
 {
     const auto bypassAll = masterBypass.load (std::memory_order_relaxed);
-    const auto inputPtr = [&] (int ch) -> const float*
+    const auto numChannels = jlimit (1, maxChains, getNumInputChannels());
+    const auto split = getRoutingMode() == RoutingMode::split;
+
+    const auto input = [&] (int ch) -> const float*
     {
-        return numInputs > 0 ? inputs[jmin (ch, numInputs - 1)] : nullptr;
+        return ch < numInputs ? inputs[ch] : nullptr;
     };
 
-    float* result0 = nullptr;
-    float* result1 = nullptr;
-
-    if (getRoutingMode() == RoutingMode::stereo)
+    const auto loadWork = [&] (int dest, const float* src)
     {
-        // Input 1 + 2 -> one stereo chain. A mono input is duplicated to both sides.
-        for (int ch = 0; ch < ioChannels; ++ch)
-        {
-            if (auto* src = inputPtr (ch))
-                workBuffer.copyFrom (ch, 0, src + offset, n);
-            else
-                workBuffer.clear (ch, 0, n);
-        }
+        if (src != nullptr)
+            workBuffer.copyFrom (dest, 0, src + offset, n);
+        else
+            workBuffer.clear (dest, 0, n);
+    };
 
-        updatePeak (inputPeaks[0], jmax (workBuffer.getMagnitude (0, 0, n), workBuffer.getMagnitude (1, 0, n)));
-
-        if (! bypassAll)
-            runChain (chains[0].audioSlots, n);
-
-        updatePeak (outputPeaks[0], jmax (workBuffer.getMagnitude (0, 0, n), workBuffer.getMagnitude (1, 0, n)));
-
-        result0 = workBuffer.getWritePointer (0);
-        result1 = workBuffer.getWritePointer (1);
-    }
-    else
+    const auto foldToResult = [&] (int dest)
     {
-        // Dual mono: input 1 -> chain A, input 2 -> chain B. Each runs on its own, as a mono signal
-        // (a plugin that only does stereo gets the signal on both sides and we fold it back to mono).
-        for (int c = 0; c < 2; ++c)
+        const auto* l = workBuffer.getReadPointer (0);
+        const auto* r = workBuffer.getReadPointer (1);
+        auto* out = resultBuffer.getWritePointer (dest);
+
+        for (int i = 0; i < n; ++i)
+            out[i] = 0.5f * (l[i] + r[i]);
+    };
+
+    // 1. Every input (or stereo pair) through its own chain -> resultBuffer, one channel per input.
+    if (split)
+    {
+        for (int c = 0; c < numChannels; ++c)
         {
-            const auto* src = inputPtr (c);
-
-            for (int ch = 0; ch < ioChannels; ++ch)
-            {
-                if (src != nullptr)
-                    workBuffer.copyFrom (ch, 0, src + offset, n);
-                else
-                    workBuffer.clear (ch, 0, n);
-            }
-
+            const auto* src = input (c);
+            loadWork (0, src);
+            loadWork (1, src);
             updatePeak (inputPeaks[c], workBuffer.getMagnitude (0, 0, n));
 
             if (! bypassAll)
                 runChain (chains[c].audioSlots, n);
 
-            const auto* l = workBuffer.getReadPointer (0);
-            const auto* r = workBuffer.getReadPointer (1);
-            auto* dest = resultBuffer.getWritePointer (c);
-
-            for (int i = 0; i < n; ++i)
-                dest[i] = 0.5f * (l[i] + r[i]);
-
-            updatePeak (outputPeaks[c], resultBuffer.getMagnitude (c, 0, n));   // what this chain produced
+            foldToResult (c);
+            updatePeak (outputPeaks[c], resultBuffer.getMagnitude (c, 0, n));
         }
-
-        result0 = resultBuffer.getWritePointer (0);
-        result1 = resultBuffer.getWritePointer (1);
-
-        if (getOutputMode() == OutputMode::merged)
+    }
+    else
+    {
+        for (int k = 0; 2 * k < numChannels; ++k)
         {
-            for (int i = 0; i < n; ++i)
+            const auto a = 2 * k, b = 2 * k + 1;
+            const auto paired = b < numChannels;
+
+            loadWork (0, input (a));
+            loadWork (1, paired ? input (b) : input (a));
+            updatePeak (inputPeaks[k], jmax (workBuffer.getMagnitude (0, 0, n), workBuffer.getMagnitude (1, 0, n)));
+
+            if (! bypassAll)
+                runChain (chains[k].audioSlots, n);
+
+            if (paired)
             {
-                const auto mixed = 0.5f * (result0[i] + result1[i]);
-                result0[i] = mixed;
-                result1[i] = mixed;
+                resultBuffer.copyFrom (a, 0, workBuffer, 0, 0, n);
+                resultBuffer.copyFrom (b, 0, workBuffer, 1, 0, n);
+                updatePeak (outputPeaks[k], jmax (resultBuffer.getMagnitude (a, 0, n), resultBuffer.getMagnitude (b, 0, n)));
+            }
+            else
+            {
+                foldToResult (a);
+                updatePeak (outputPeaks[k], resultBuffer.getMagnitude (a, 0, n));
             }
         }
     }
 
-    // Results -> second device (virtual cable) and/or the input device's outputs.
-    const auto external = bridge.isActive();
-
-    if (external)
-        bridge.push (result0, result1, n);
-
-    const auto silenceMain = external && ! monitorMain.load (std::memory_order_relaxed);
-
+    // 2. Results -> every output route.
     for (int ch = 0; ch < numOutputs; ++ch)
+        if (outputs[ch] != nullptr)
+            FloatVectorOperations::clear (outputs[ch] + offset, n);
+
+    bool mixReady = false;
+
+    const auto sourcePointer = [&] (int source) -> const float*
     {
-        if (outputs[ch] == nullptr)
+        if (source >= 0 && source < numChannels)
+            return resultBuffer.getReadPointer (source);
+
+        if (source == OutputRoute::sourceMix)
+        {
+            if (! mixReady)
+            {
+                auto* mix = mixBuffer.getWritePointer (0);
+                FloatVectorOperations::clear (mix, n);
+
+                for (int c = 0; c < numChannels; ++c)
+                    FloatVectorOperations::add (mix, resultBuffer.getReadPointer (c), n);
+
+                FloatVectorOperations::multiply (mix, 1.0f / (float) numChannels, n);
+                mixReady = true;
+            }
+
+            return mixBuffer.getReadPointer (0);
+        }
+
+        return silenceBuffer.getReadPointer (0);
+    };
+
+    const SpinLock::ScopedLockType lock (routeLock);
+
+    for (auto& route : audioRoutes)
+    {
+        if (! route->enabled.load (std::memory_order_relaxed))
             continue;
 
-        if (silenceMain || ch > 1)
-            FloatVectorOperations::clear (outputs[ch] + offset, n);
+        const auto* left  = sourcePointer (route->sourceLeft.load (std::memory_order_relaxed));
+        const auto* right = sourcePointer (route->sourceRight.load (std::memory_order_relaxed));
+
+        if (route->isCard)
+        {
+            if (numOutputs > 0 && outputs[0] != nullptr)
+                FloatVectorOperations::copy (outputs[0] + offset, left, n);
+
+            if (numOutputs > 1 && outputs[1] != nullptr)
+                FloatVectorOperations::copy (outputs[1] + offset, right, n);
+        }
         else
-            FloatVectorOperations::copy (outputs[ch] + offset, ch == 0 ? result0 : result1, n);
+        {
+            route->bridge.push (left, right, n);
+        }
     }
 }
 
@@ -678,23 +921,15 @@ void AudioEngine::changeListenerCallback (ChangeBroadcaster* source)
             settings.saveIfNeeded();
         }
     }
-    else if (source == &outputManager)
-    {
-        if (bridge.isActive())
-        {
-            if (auto xml = outputManager.createStateXml())
-                settings.setValue (outputDeviceKey, xml.get());
-            else
-                settings.removeValue (outputDeviceKey);
-
-            settings.saveIfNeeded();
-        }
-
-        sendChangeMessage();
-    }
     else if (source == &deviceManager)
     {
         saveAudioDeviceState();
+        sendChangeMessage();
+    }
+    else
+    {
+        // One of the output devices changed: remember its setup.
+        saveState();
         sendChangeMessage();
     }
 }
