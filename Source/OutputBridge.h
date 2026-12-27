@@ -39,6 +39,23 @@ public:
         needsReset = true;
     }
 
+    /** How much safety buffer is kept, in output blocks (>= 1). Smaller means lower latency but less
+        headroom against timing jitter of the two devices. */
+    void setSafetyMargin (double outputBlocks) noexcept
+    {
+        margin = juce::jmax (1.0, outputBlocks);
+    }
+
+    /** Estimated delay added by the bridge, in milliseconds. */
+    double getBufferedMs() const noexcept
+    {
+        const auto inRate = srcRate.load(), outRate = dstRate.load();
+        if (inRate <= 0.0 || outRate <= 0.0)
+            return 0.0;
+
+        return 1000.0 * (srcBlock.load() + margin.load() * dstBlock.load() * inRate / outRate) / inRate;
+    }
+
     int getUnderruns() const noexcept { return underruns.load(); }
     int getOverruns() const noexcept  { return overruns.load(); }
 
@@ -111,7 +128,7 @@ public:
 
         const auto nominal = inRate / outRate;   // input frames consumed per output frame
         const auto outBlock = juce::jmax (dstBlock.load(), numSamples);
-        const auto target = juce::jmax (256, (int) (srcBlock.load() + 1.5 * outBlock * nominal));
+        const auto target = juce::jmax (64, (int) (srcBlock.load() + margin.load() * outBlock * nominal));
         const auto ready = fifo.getNumReady();
 
         if (! primed)
@@ -172,6 +189,7 @@ private:
     std::atomic<bool> active { false }, needsReset { true };
     std::atomic<double> srcRate { 48000.0 }, dstRate { 48000.0 };
     std::atomic<int> srcBlock { 256 }, dstBlock { 256 };
+    std::atomic<double> margin { 1.5 };
     std::atomic<int> underruns { 0 }, overruns { 0 };
 
     // consumer-thread state

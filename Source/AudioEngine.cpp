@@ -37,6 +37,12 @@ namespace
         tryLayout (p, AudioChannelSet::stereo());
     }
 
+    /** Bridge safety buffer, in output blocks, for each cable latency mode. */
+    double marginForMode (int mode) noexcept
+    {
+        return mode == 0 ? 1.25 : mode == 1 ? 1.5 : 2.5;
+    }
+
     void updatePeak (std::atomic<float>& peak, float value) noexcept
     {
         auto current = peak.load (std::memory_order_relaxed);
@@ -76,6 +82,7 @@ AudioEngine::AudioEngine (PropertiesFile& s) : settings (s)
                 if (type->getDeviceNames().size() > 0)
                 {
                     deviceManager.setCurrentAudioDeviceType ("ASIO", true);
+                    preferSmallBuffer();
                     break;
                 }
             }
@@ -88,6 +95,8 @@ AudioEngine::AudioEngine (PropertiesFile& s) : settings (s)
         currentBlockSize  = device->getCurrentBufferSizeSamples();
         numInputChannels  = jmax (1, device->getActiveInputChannels().countNumberOfSetBits());
     }
+
+    cableLatencyMode = jlimit (0, 2, settings.getIntValue ("cableLatency", 1));
 
     loadState();
     loadRoutes();
@@ -125,6 +134,27 @@ AudioEngine::~AudioEngine()
 
     for (auto& c : chains)
         c.slots.clear();
+}
+
+void AudioEngine::preferSmallBuffer()
+{
+    // The driver's default is often 512 samples or more. On a first run pick the smallest buffer
+    // that is at least 128 samples; the user can change it in the settings at any time.
+    auto* device = deviceManager.getCurrentAudioDevice();
+    if (device == nullptr)
+        return;
+
+    int best = 0;
+    for (const auto size : device->getAvailableBufferSizes())
+        if (size >= 128 && (best == 0 || size < best))
+            best = size;
+
+    if (best == 0 || best == device->getCurrentBufferSizeSamples())
+        return;
+
+    auto setup = deviceManager.getAudioDeviceSetup();
+    setup.bufferSize = best;
+    deviceManager.setAudioDeviceSetup (setup, true);
 }
 
 File AudioEngine::getDeadMansPedalFile() const
@@ -367,10 +397,55 @@ std::shared_ptr<OutputRoute> AudioEngine::createRoute (bool isCard, const XmlEle
         route->manager->addChangeListener (this);
         route->manager->initialise (0, ioChannels, deviceState, false);   // nothing opens until a device is chosen
         route->bridge.setSourceFormat (currentSampleRate, currentBlockSize);
+        route->bridge.setSafetyMargin (marginForMode (cableLatencyMode));
         route->bridge.setActive (true);
     }
 
     return route;
+}
+
+void AudioEngine::setCableLatencyMode (int mode)
+{
+    mode = jlimit (0, 2, mode);
+
+    if (mode == cableLatencyMode)
+        return;
+
+    cableLatencyMode = mode;
+    settings.setValue ("cableLatency", mode);
+    settings.saveIfNeeded();
+
+    for (auto& r : routes)
+        if (! r->isCard)
+            r->bridge.setSafetyMargin (marginForMode (mode));
+
+    sendChangeMessage();
+}
+
+double AudioEngine::getRouteLatencyMs (const OutputRoute& route) const
+{
+    auto* device = deviceManager.getCurrentAudioDevice();
+    if (device == nullptr)
+        return 0.0;
+
+    const auto sr = device->getCurrentSampleRate();
+    if (sr <= 0.0)
+        return 0.0;
+
+    const auto inputAndPlugins = (device->getInputLatencyInSamples() + getChainLatencySamples()) * 1000.0 / sr;
+
+    if (route.isCard)
+        return inputAndPlugins + device->getOutputLatencyInSamples() * 1000.0 / sr;
+
+    if (route.manager == nullptr)
+        return 0.0;
+
+    auto* out = route.manager->getCurrentAudioDevice();
+    if (out == nullptr || out->getCurrentSampleRate() <= 0.0)
+        return 0.0;
+
+    return inputAndPlugins + route.bridge.getBufferedMs()
+             + out->getOutputLatencyInSamples() * 1000.0 / out->getCurrentSampleRate();
 }
 
 void AudioEngine::shutdownRoute (OutputRoute& route)
@@ -741,10 +816,17 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputs, 
         processChunk (inputs, numInputs, outputs, numOutputs, offset, jmin (chunk, numSamples - offset));
 }
 
+bool AudioEngine::chainHasWork (const std::vector<std::shared_ptr<PluginSlot>>& slotsToCheck) noexcept
+{
+    for (auto& slot : slotsToCheck)
+        if (slot->isLoaded() && ! slot->bypassed.load (std::memory_order_relaxed))
+            return true;
+
+    return false;
+}
+
 void AudioEngine::runChain (const std::vector<std::shared_ptr<PluginSlot>>& slotsToRun, int n) noexcept
 {
-    const SpinLock::ScopedLockType lock (chainLock);
-
     for (auto& slot : slotsToRun)
     {
         if (! slot->isLoaded() || slot->bypassed.load (std::memory_order_relaxed))
@@ -785,17 +867,56 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
     const auto numChannels = jlimit (1, maxChains, getNumInputChannels());
     const auto split = getRoutingMode() == RoutingMode::split;
 
+    // Lock order is always routes -> chains. Both locks are held for the whole chunk, so the audio
+    // thread takes each of them once per block instead of once per chain.
+    const SpinLock::ScopedLockType routesGuard (routeLock);
+
+    // Which inputs does anything listen to? Chains nobody listens to are not processed at all.
+    uint32_t usedMask = 0;
+
+    for (auto& route : audioRoutes)
+    {
+        if (! route->enabled.load (std::memory_order_relaxed))
+            continue;
+
+        for (const auto source : { route->sourceLeft.load (std::memory_order_relaxed),
+                                   route->sourceRight.load (std::memory_order_relaxed) })
+        {
+            if (source >= 0 && source < numChannels)
+                usedMask |= (1u << source);
+            else if (source == OutputRoute::sourceMix)
+                usedMask = ~0u;
+        }
+    }
+
     const auto input = [&] (int ch) -> const float*
     {
-        return ch < numInputs ? inputs[ch] : nullptr;
+        return ch < numInputs && inputs[ch] != nullptr ? inputs[ch] + offset : nullptr;
+    };
+
+    const auto peakOf = [n] (const float* p) noexcept
+    {
+        if (p == nullptr)
+            return 0.0f;
+
+        const auto range = FloatVectorOperations::findMinAndMax (p, n);
+        return jmax (std::abs (range.getStart()), std::abs (range.getEnd()));
     };
 
     const auto loadWork = [&] (int dest, const float* src)
     {
         if (src != nullptr)
-            workBuffer.copyFrom (dest, 0, src + offset, n);
+            workBuffer.copyFrom (dest, 0, src, n);
         else
             workBuffer.clear (dest, 0, n);
+    };
+
+    const auto copyResult = [&] (int dest, const float* src)
+    {
+        if (src != nullptr)
+            resultBuffer.copyFrom (dest, 0, src, n);
+        else
+            resultBuffer.clear (dest, 0, n);
     };
 
     const auto foldToResult = [&] (int dest)
@@ -809,46 +930,81 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
     };
 
     // 1. Every input (or stereo pair) through its own chain -> resultBuffer, one channel per input.
-    if (split)
     {
-        for (int c = 0; c < numChannels; ++c)
-        {
-            const auto* src = input (c);
-            loadWork (0, src);
-            loadWork (1, src);
-            updatePeak (inputPeaks[c], workBuffer.getMagnitude (0, 0, n));
+        const SpinLock::ScopedLockType chainsGuard (chainLock);
 
-            if (! bypassAll)
+        if (split)
+        {
+            for (int c = 0; c < numChannels; ++c)
+            {
+                const auto* src = input (c);
+                const auto inPeak = peakOf (src);
+                updatePeak (inputPeaks[c], inPeak);
+
+                if (((usedMask >> c) & 1u) == 0)
+                {
+                    updatePeak (outputPeaks[c], inPeak);
+                    continue;
+                }
+
+                if (bypassAll || ! chainHasWork (chains[c].audioSlots))
+                {
+                    copyResult (c, src);                 // nothing to run: the input goes straight through
+                    updatePeak (outputPeaks[c], inPeak);
+                    continue;
+                }
+
+                loadWork (0, src);
+                loadWork (1, src);
                 runChain (chains[c].audioSlots, n);
-
-            foldToResult (c);
-            updatePeak (outputPeaks[c], resultBuffer.getMagnitude (c, 0, n));
+                foldToResult (c);
+                updatePeak (outputPeaks[c], resultBuffer.getMagnitude (c, 0, n));
+            }
         }
-    }
-    else
-    {
-        for (int k = 0; 2 * k < numChannels; ++k)
+        else
         {
-            const auto a = 2 * k, b = 2 * k + 1;
-            const auto paired = b < numChannels;
+            for (int k = 0; 2 * k < numChannels; ++k)
+            {
+                const auto a = 2 * k, b = 2 * k + 1;
+                const auto paired = b < numChannels;
+                const auto* srcA = input (a);
+                const auto* srcB = paired ? input (b) : srcA;
+                const auto inPeak = jmax (peakOf (srcA), paired ? peakOf (srcB) : 0.0f);
+                updatePeak (inputPeaks[k], inPeak);
 
-            loadWork (0, input (a));
-            loadWork (1, paired ? input (b) : input (a));
-            updatePeak (inputPeaks[k], jmax (workBuffer.getMagnitude (0, 0, n), workBuffer.getMagnitude (1, 0, n)));
+                const auto pairUsed = (usedMask >> a) & (paired ? 3u : 1u);
 
-            if (! bypassAll)
+                if (pairUsed == 0)
+                {
+                    updatePeak (outputPeaks[k], inPeak);
+                    continue;
+                }
+
+                if (bypassAll || ! chainHasWork (chains[k].audioSlots))
+                {
+                    copyResult (a, srcA);
+                    if (paired)
+                        copyResult (b, srcB);
+
+                    updatePeak (outputPeaks[k], inPeak);
+                    continue;
+                }
+
+                loadWork (0, srcA);
+                loadWork (1, srcB);
                 runChain (chains[k].audioSlots, n);
 
-            if (paired)
-            {
-                resultBuffer.copyFrom (a, 0, workBuffer, 0, 0, n);
-                resultBuffer.copyFrom (b, 0, workBuffer, 1, 0, n);
-                updatePeak (outputPeaks[k], jmax (resultBuffer.getMagnitude (a, 0, n), resultBuffer.getMagnitude (b, 0, n)));
-            }
-            else
-            {
-                foldToResult (a);
-                updatePeak (outputPeaks[k], resultBuffer.getMagnitude (a, 0, n));
+                if (paired)
+                {
+                    resultBuffer.copyFrom (a, 0, workBuffer, 0, 0, n);
+                    resultBuffer.copyFrom (b, 0, workBuffer, 1, 0, n);
+                    updatePeak (outputPeaks[k], jmax (resultBuffer.getMagnitude (a, 0, n), resultBuffer.getMagnitude (b, 0, n)));
+                }
+                else
+                {
+                    foldToResult (a);
+                    updatePeak (outputPeaks[k], resultBuffer.getMagnitude (a, 0, n));
+                }
             }
         }
     }
@@ -884,8 +1040,6 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
 
         return silenceBuffer.getReadPointer (0);
     };
-
-    const SpinLock::ScopedLockType lock (routeLock);
 
     for (auto& route : audioRoutes)
     {

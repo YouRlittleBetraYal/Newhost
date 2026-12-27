@@ -116,6 +116,13 @@ public:
     void setRouteEnabled (int routeId, bool shouldBeEnabled);
     juce::String getRouteDeviceName (const OutputRoute&) const;
 
+    /** Safety buffer of the virtual-cable outputs: 0 = lowest latency, 1 = balanced, 2 = safe. */
+    int getCableLatencyMode() const noexcept                        { return cableLatencyMode; }
+    void setCableLatencyMode (int mode);
+
+    /** Estimated delay from the input to this output in milliseconds (0 if not known). */
+    double getRouteLatencyMs (const OutputRoute&) const;
+
     /** Called just before a slot's plugin instance is destroyed, so editors can be closed. */
     std::function<void (int uid)> onSlotWillBeRemoved;
 
@@ -139,6 +146,7 @@ private:
         std::vector<std::shared_ptr<PluginSlot>> audioSlots;   // audio-thread view, swapped under the lock
     };
 
+    void preferSmallBuffer();
     void loadState();
     void loadChain (const juce::XmlElement&, Chain&);
     std::unique_ptr<juce::XmlElement> createChainXml (const Chain&, const juce::String& tag) const;
@@ -163,7 +171,10 @@ private:
     void processChunk (const float* const* inputs, int numInputs, float* const* outputs, int numOutputs,
                        int offset, int numSamples) noexcept;
 
-    /** Runs the work buffer (channels 0 and 1) through one chain. Audio thread only. */
+    /** True if the chain contains at least one loaded plugin that is not bypassed. Audio thread only. */
+    static bool chainHasWork (const std::vector<std::shared_ptr<PluginSlot>>&) noexcept;
+
+    /** Runs the work buffer (channels 0 and 1) through one chain. Audio thread only, chainLock held. */
     void runChain (const std::vector<std::shared_ptr<PluginSlot>>&, int numSamples) noexcept;
 
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
@@ -197,6 +208,7 @@ private:
     int currentBlockSize = 512;
     int nextUid = 1;
     int nextRouteId = 1;
+    int cableLatencyMode = 1;
     bool isLoadingState = false;
     std::shared_ptr<bool> aliveFlag = std::make_shared<bool> (true);
 

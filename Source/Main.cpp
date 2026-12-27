@@ -136,6 +136,9 @@ public:
 
         LookAndFeel::setDefaultLookAndFeel (&lookAndFeel);
 
+        // Fewer dropouts at small buffer sizes when other programs keep the CPU busy.
+        Process::setPriority (Process::HighPriority);
+
         engine = std::make_unique<AudioEngine> (settings);
 
         auto title = getApplicationName();
