@@ -12,6 +12,7 @@ public:
     ~OutputsPanel() override;
 
     void rebuild();
+    void pushMeters();
 
     void paint (juce::Graphics&) override;
     void resized() override;

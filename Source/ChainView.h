@@ -18,13 +18,16 @@ public:
     void resized() override;
 
 private:
+    void updateControls();
+
     MainComponent& owner;
     int chain;
     std::unique_ptr<ChainList> list;
     juce::Viewport viewport;
-    juce::TextButton addButton;
+    juce::TextButton addButton, muteButton { "M" };
+    juce::Slider gainSlider;
     LevelMeter inMeter, outMeter;
-    juce::Rectangle<int> meterPanel;
+    juce::Rectangle<int> meterPanel, gainLabelArea;
 };
 
 /** Holds all columns side by side; the owner puts it in a horizontal viewport. */

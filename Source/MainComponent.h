@@ -58,6 +58,8 @@ private:
     void updateModeControls();
     void layoutColumns();
     void closeRouteDialog (int routeId);
+    void showPresetsMenu();
+    void askPresetName();
 
     AudioEngine& engine;
     PluginWindowManager editorWindows;
@@ -71,6 +73,7 @@ private:
     juce::TextButton stereoModeButton { "Stereo" };
     juce::TextButton splitModeButton { "Separate inputs" };
     juce::TextButton manageButton { "Plugins" };
+    juce::TextButton presetsButton { "Presets" };
 
     std::unique_ptr<ColumnsHolder> columnsHolder;
     juce::Viewport columnsViewport;

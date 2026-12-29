@@ -313,6 +313,25 @@ ChainColumn::ChainColumn (MainComponent& o, int chainIndex)
     viewport.setScrollBarThickness (8);
     addAndMakeVisible (viewport);
 
+    muteButton.setClickingTogglesState (true);
+    muteButton.setColour (TextButton::buttonOnColourId, C::danger);
+    muteButton.setColour (TextButton::textColourOnId, juce::Colours::white);
+    muteButton.setTooltip ("Mute this input");
+    muteButton.onClick = [this] { owner.getEngine().setInputMuted (chain, muteButton.getToggleState()); };
+    addAndMakeVisible (muteButton);
+
+    gainSlider.setSliderStyle (Slider::LinearHorizontal);
+    gainSlider.setTextBoxStyle (Slider::NoTextBox, true, 0, 0);
+    gainSlider.setRange (-60.0, 12.0, 0.1);
+    gainSlider.setDoubleClickReturnValue (true, 0.0);
+    gainSlider.setTooltip ("Input level before the plugins (double-click for 0 dB)");
+    gainSlider.onValueChange = [this]
+    {
+        owner.getEngine().setInputGainDb (chain, (float) gainSlider.getValue());
+        repaint (gainLabelArea);
+    };
+    addAndMakeVisible (gainSlider);
+
     addButton.setButtonText ("Add plugin");
     addButton.setColour (TextButton::buttonColourId, C::accent);
     addButton.setColour (TextButton::textColourOffId, juce::Colours::white);
@@ -322,8 +341,16 @@ ChainColumn::ChainColumn (MainComponent& o, int chainIndex)
 
 ChainColumn::~ChainColumn() = default;
 
+void ChainColumn::updateControls()
+{
+    auto& engine = owner.getEngine();
+    muteButton.setToggleState (engine.isInputMuted (chain), dontSendNotification);
+    gainSlider.setValue (engine.getInputGainDb (chain), dontSendNotification);
+}
+
 void ChainColumn::refresh()
 {
+    updateControls();
     list->rebuild();
     resized();
     repaint();
@@ -360,6 +387,11 @@ void ChainColumn::paint (Graphics& g)
 
     g.setColour (C::surface);
     g.fillRoundedRectangle (meterPanel.toFloat(), Theme::radius);
+
+    const auto db = (float) gainSlider.getValue();
+    g.setColour (C::textDim);
+    g.setFont (Theme::font (11.5f));
+    g.drawText (db <= -60.0f ? String ("-inf") : String (db, 1) + " dB", gainLabelArea, Justification::centredRight);
     g.setColour (C::border);
     g.drawRoundedRectangle (meterPanel.toFloat().reduced (0.5f), Theme::radius, 1.0f);
 }
@@ -369,10 +401,15 @@ void ChainColumn::resized()
     auto area = getLocalBounds();
     area.removeFromTop (18 + 8);
 
-    meterPanel = area.removeFromTop (58);
+    meterPanel = area.removeFromTop (92);
     auto inner = meterPanel.reduced (14, 10);
     inMeter.setBounds (inner.removeFromTop (19));
-    outMeter.setBounds (inner.removeFromBottom (19));
+    outMeter.setBounds (inner.removeFromTop (19));
+    inner.removeFromTop (6);
+    muteButton.setBounds (inner.removeFromLeft (28));
+    inner.removeFromLeft (8);
+    gainLabelArea = inner.removeFromRight (56);
+    gainSlider.setBounds (inner);
     area.removeFromTop (12);
 
     addButton.setBounds (area.removeFromBottom (42));

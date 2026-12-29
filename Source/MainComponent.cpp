@@ -102,6 +102,10 @@ MainComponent::MainComponent (AudioEngine& e) : engine (e)
     addAndMakeVisible (stereoModeButton);
     addAndMakeVisible (splitModeButton);
 
+    presetsButton.setTooltip ("Save and load complete setups: plugins, inputs and outputs");
+    presetsButton.onClick = [this] { showPresetsMenu(); };
+    addAndMakeVisible (presetsButton);
+
     manageButton.setTooltip ("Scan for plugins and manage the plugin library");
     manageButton.onClick = [this] { showPluginManager(); };
     addAndMakeVisible (manageButton);
@@ -183,9 +187,11 @@ void MainComponent::resized()
     modeRow.removeFromLeft (6);
     splitModeButton.setBounds (modeRow.removeFromLeft (130));
     manageButton.setBounds (modeRow.removeFromRight (96));
+    modeRow.removeFromRight (8);
+    presetsButton.setBounds (modeRow.removeFromRight (96));
 
     area.removeFromBottom (16);
-    outputsPanel->setBounds (area.removeFromBottom (270));
+    outputsPanel->setBounds (area.removeFromBottom (300));
     area.removeFromBottom (16);
     area.removeFromTop (14);
 
@@ -220,6 +226,7 @@ void MainComponent::changeListenerCallback (ChangeBroadcaster*)
 void MainComponent::timerCallback()
 {
     columnsHolder->pushMeters (engine.getNumActiveChains());
+    outputsPanel->pushMeters();
 }
 
 void MainComponent::refreshStatus()
@@ -228,9 +235,10 @@ void MainComponent::refreshStatus()
 
     auto* device = engine.getDeviceManager().getCurrentAudioDevice();
 
-    if (device == nullptr)
+    if (device == nullptr || ! device->isOpen())
     {
-        statusText = "No audio device - open settings";
+        statusText = engine.isWaitingForDevice() ? "Audio device not found - reconnecting..."
+                                                 : "No audio device - open settings";
         statusIsWarning = true;
         return;
     }
@@ -397,4 +405,84 @@ void MainComponent::removeRoute (int routeId)
 {
     closeRouteDialog (routeId);    // its selector refers to the route's device manager
     engine.removeRoute (routeId);
+}
+
+//==============================================================================
+void MainComponent::showPresetsMenu()
+{
+    const auto names = engine.getPresetNames();
+
+    PopupMenu menu;
+    menu.addItem (1, "Save current setup as...");
+    menu.addSeparator();
+
+    if (names.isEmpty())
+        menu.addItem (2, "No saved presets yet", false, false);
+
+    for (int i = 0; i < names.size(); ++i)
+        menu.addItem (100 + i, names[i]);
+
+    if (! names.isEmpty())
+    {
+        PopupMenu deleteMenu;
+        for (int i = 0; i < names.size(); ++i)
+            deleteMenu.addItem (1000 + i, names[i]);
+
+        menu.addSeparator();
+        menu.addSubMenu ("Delete preset", deleteMenu);
+    }
+
+    menu.addItem (3, "Open presets folder");
+
+    menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&presetsButton).withMinimumWidth (220),
+        [safe = SafePointer<MainComponent> (this), names] (int result)
+        {
+            if (safe == nullptr || result == 0)
+                return;
+
+            auto& e = safe->engine;
+
+            if (result == 1)
+            {
+                safe->askPresetName();
+            }
+            else if (result == 3)
+            {
+                e.getPresetsFolder().createDirectory();
+                e.getPresetsFolder().revealToUser();
+            }
+            else if (result >= 1000 && result - 1000 < names.size())
+            {
+                e.deletePreset (names[result - 1000]);
+            }
+            else if (result >= 100 && result - 100 < names.size())
+            {
+                const auto name = names[result - 100];
+
+                MessageManager::callAsync ([safe, name]
+                {
+                    if (safe != nullptr && ! safe->engine.loadPreset (name))
+                        AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Could not load preset", name);
+                });
+            }
+        });
+}
+
+void MainComponent::askPresetName()
+{
+    auto* window = new AlertWindow ("Save preset", "Name of the preset:", MessageBoxIconType::NoIcon, this);
+    window->addTextEditor ("name", "", {});
+    window->addButton ("Save", 1, KeyPress (KeyPress::returnKey));
+    window->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+
+    window->enterModalState (true, ModalCallbackFunction::create ([safe = SafePointer<MainComponent> (this), window] (int result)
+    {
+        if (result != 1 || safe == nullptr)
+            return;
+
+        const auto name = window->getTextEditorContents ("name").trim();
+
+        if (name.isNotEmpty() && ! safe->engine.savePreset (name))
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Could not save preset", name);
+    }), true);
 }

@@ -57,6 +57,19 @@ public:
 
         presetBox.setTooltip ("What this output plays");
 
+        volumeSlider.setSliderStyle (Slider::LinearHorizontal);
+        volumeSlider.setTextBoxStyle (Slider::NoTextBox, true, 0, 0);
+        volumeSlider.setRange (-60.0, 12.0, 0.1);
+        volumeSlider.setDoubleClickReturnValue (true, 0.0);
+        volumeSlider.setTooltip ("Output volume (double-click for 0 dB)");
+        volumeSlider.setValue (route != nullptr ? AudioEngine::getRouteGainDb (*route) : 0.0, dontSendNotification);
+        volumeSlider.onValueChange = [this]
+        {
+            owner.getEngine().setRouteGainDb (routeId, (float) volumeSlider.getValue());
+            repaint (volumeLabel);
+        };
+        addAndMakeVisible (volumeSlider);
+
         for (auto* c : std::initializer_list<Component*> { &presetBox, &leftBox, &rightBox, &powerButton,
                                                            &removeButton, &deviceButton })
             addAndMakeVisible (c);
@@ -66,7 +79,17 @@ public:
         rightBox.setVisible (expanded);
     }
 
-    int getDesiredHeight() const noexcept   { return expanded ? 118 : 82; }
+    int getDesiredHeight() const noexcept   { return expanded ? 154 : 118; }
+
+    void pushMeter()
+    {
+        if (auto* route = owner.getEngine().findRoute (routeId))
+        {
+            const auto db = Decibels::gainToDecibels (AudioEngine::takeRoutePeak (*route), -100.0f);
+            level = db > level ? db : jmax (db, level - 0.9f);
+            repaint (meterArea);
+        }
+    }
 
     void paint (Graphics& g) override
     {
@@ -112,6 +135,22 @@ public:
         g.setColour (C::textDim);
         g.setFont (Theme::font (12.5f));
         g.drawText ("Plays", playsLabel, Justification::centredLeft);
+        g.drawText ("Volume", volumeText, Justification::centredLeft);
+
+        const auto vol = (float) volumeSlider.getValue();
+        g.drawText (vol <= -60.0f ? String ("-inf") : String (vol, 1) + " dB", volumeLabel, Justification::centredRight);
+
+        // Level of what is actually sent out
+        auto track = meterArea.toFloat().withSizeKeepingCentre ((float) meterArea.getWidth(), 4.0f);
+        g.setColour (C::surfaceHigh);
+        g.fillRoundedRectangle (track, 2.0f);
+        const auto proportion = jlimit (0.0f, 1.0f, (level + 60.0f) / 66.0f);
+
+        if (on && proportion > 0.0f)
+        {
+            g.setColour (level > -3.0f ? C::danger : level > -12.0f ? C::warning : C::active);
+            g.fillRoundedRectangle (track.withWidth (track.getWidth() * proportion), 2.0f);
+        }
 
         if (expanded)
         {
@@ -144,6 +183,15 @@ public:
         auto line = area.removeFromTop (30);
         playsLabel = line.removeFromLeft (44);
         presetBox.setBounds (line);
+
+        area.removeFromTop (8);
+        auto vol = area.removeFromTop (24);
+        volumeText = vol.removeFromLeft (52);
+        volumeLabel = vol.removeFromRight (60);
+        volumeSlider.setBounds (vol);
+
+        area.removeFromTop (4);
+        meterArea = area.removeFromTop (6);
 
         if (expanded)
         {
@@ -272,7 +320,9 @@ private:
     Theme::IconButton powerButton { "enabled", Theme::Icons::power() };
     Theme::IconButton removeButton { "remove", Theme::Icons::cross() };
     TextButton deviceButton;
-    Rectangle<int> titleArea, playsLabel, labelL, labelR;
+    Slider volumeSlider;
+    float level = -100.0f;
+    Rectangle<int> titleArea, playsLabel, labelL, labelR, volumeText, volumeLabel, meterArea;
 };
 
 //==============================================================================
@@ -312,6 +362,12 @@ void OutputsPanel::rebuild()
 
     layoutRows();
     repaint();
+}
+
+void OutputsPanel::pushMeters()
+{
+    for (auto* row : rows)
+        row->pushMeter();
 }
 
 void OutputsPanel::paint (Graphics& g)

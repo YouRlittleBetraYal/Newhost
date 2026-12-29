@@ -100,6 +100,9 @@ private:
         }
 
         m.addSeparator();
+        if (engine != nullptr)
+            m.addItem ("Restart audio", [this] { engine->restartAudio(); });
+
         m.addItem ("Quit", [this] { if (onQuit) onQuit(); });
 
         const auto mouse = Desktop::getMousePosition();

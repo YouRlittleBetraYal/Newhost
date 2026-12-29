@@ -41,6 +41,13 @@ struct OutputRoute
     bool isCard = false;                         // true: outputs of the input device itself
     std::atomic<bool> enabled { true };
     std::atomic<int> sourceLeft { 0 }, sourceRight { 1 };
+    std::atomic<float> gain { 1.0f };            // linear output volume
+    std::atomic<float> peak { 0.0f };            // level meter, reset on read
+    float lastGain = 1.0f;                       // audio thread only: start of the next gain ramp
+
+    // Message thread: the device setup to bring back after the device disappeared.
+    juce::AudioDeviceManager::AudioDeviceSetup pendingSetup;
+    bool hasPendingSetup = false;
 
     OutputBridge bridge;                         // used by device routes only
     std::unique_ptr<juce::AudioDeviceManager> manager;   // device routes only (declared after bridge)
@@ -98,6 +105,12 @@ public:
     void movePlugin (int chain, int fromIndex, int toIndex);
     void setBypassed (int uid, bool shouldBeBypassed);
 
+    /** Level and mute of an input (one per chain: of a single input, or of a stereo pair). */
+    float getInputGainDb (int chain) const noexcept;
+    void setInputGainDb (int chain, float db);
+    bool isInputMuted (int chain) const noexcept;
+    void setInputMuted (int chain, bool shouldBeMuted);
+
     void setMasterBypass (bool) noexcept;
     bool isMasterBypassed() const noexcept                          { return masterBypass.load(); }
 
@@ -114,6 +127,9 @@ public:
     void removeRoute (int routeId);
     void setRouteSource (int routeId, bool leftChannel, int source);
     void setRouteEnabled (int routeId, bool shouldBeEnabled);
+    void setRouteGainDb (int routeId, float db);
+    static float getRouteGainDb (const OutputRoute&) noexcept;
+    static float takeRoutePeak (OutputRoute& r) noexcept            { return r.peak.exchange (0.0f); }
     juce::String getRouteDeviceName (const OutputRoute&) const;
 
     /** Safety buffer of the virtual-cable outputs: 0 = lowest latency, 1 = balanced, 2 = safe. */
@@ -125,6 +141,22 @@ public:
 
     /** Called just before a slot's plugin instance is destroyed, so editors can be closed. */
     std::function<void (int uid)> onSlotWillBeRemoved;
+
+    //==============================================================================
+    // Presets: the complete setup (plugin chains with their settings, mode, inputs, outputs)
+    juce::File getPresetsFolder() const;
+    juce::StringArray getPresetNames() const;
+    bool savePreset (const juce::String& name);
+    bool loadPreset (const juce::String& name);
+    void deletePreset (const juce::String& name);
+
+    //==============================================================================
+    // Devices
+    /** True while the selected audio device is missing (unplugged) and the engine keeps trying to reopen it. */
+    bool isWaitingForDevice() const;
+
+    /** Closes and reopens all audio devices. */
+    void restartAudio();
 
     //==============================================================================
     /** Peak levels since the last call (0..1+), reset on read. */
@@ -151,6 +183,14 @@ private:
     void loadChain (const juce::XmlElement&, Chain&);
     std::unique_ptr<juce::XmlElement> createChainXml (const Chain&, const juce::String& tag) const;
     void loadRoutes();
+    void addRoutesFromXml (const juce::XmlElement&);
+    void recoverDevices();
+    bool wantsMainDevice() const
+    {
+        const auto setup = deviceManager.getAudioDeviceSetup();
+        return setup.inputDeviceName.isNotEmpty() || setup.outputDeviceName.isNotEmpty();
+    }
+    juce::File getPresetFile (const juce::String& name) const;
     std::unique_ptr<juce::XmlElement> createRoutesXml() const;
     std::shared_ptr<OutputRoute> createRoute (bool isCard, const juce::XmlElement* deviceState);
     void shutdownRoute (OutputRoute&);
@@ -197,18 +237,36 @@ private:
     juce::AudioBuffer<float> resultBuffer;   // finished mono result of every input
     juce::AudioBuffer<float> mixBuffer;      // average of all results
     juce::AudioBuffer<float> silenceBuffer;
+    juce::AudioBuffer<float> routeScratch;   // gain-adjusted copy of what goes to a virtual cable
     juce::MidiBuffer midiBuffer;
     static constexpr int maxChannels = 64;
 
     std::atomic<bool> masterBypass { false };
     std::atomic<int> routingMode { (int) RoutingMode::split };
     std::atomic<int> numInputChannels { 2 };
+
+    struct InputStrip
+    {
+        std::atomic<float> gain { 1.0f };    // linear, set from the dB value
+        std::atomic<bool> muted { false };
+        float gainDb = 0.0f;                 // message thread
+        float lastGain = 1.0f;               // audio thread: start of the next gain ramp
+    };
+    InputStrip strips[maxChains];
+
+    struct RecoveryTimer : juce::Timer
+    {
+        std::function<void()> callback;
+        void timerCallback() override { if (callback) callback(); }
+    } recoveryTimer;
     std::atomic<float> inputPeaks[maxChains] {}, outputPeaks[maxChains] {};
     double currentSampleRate = 48000.0;
     int currentBlockSize = 512;
     int nextUid = 1;
     int nextRouteId = 1;
     int cableLatencyMode = 1;
+    juce::AudioDeviceManager::AudioDeviceSetup pendingMainSetup;
+    bool hasPendingMainSetup = false;
     bool isLoadingState = false;
     std::shared_ptr<bool> aliveFlag = std::make_shared<bool> (true);
 

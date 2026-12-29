@@ -37,7 +37,11 @@ public:
         cableLatency.setTooltip ("Safety buffer between the sound card and a virtual cable. "
                                  "Lower values reduce the delay of virtual cable outputs.");
 
-        for (auto* c : std::initializer_list<Component*> { &inputSelector, &cableLatency, &closeToTray, &startMinimised })
+        restartButton.setButtonText ("Restart audio");
+        restartButton.setTooltip ("Close and reopen all audio devices");
+        restartButton.onClick = [this] { engine.restartAudio(); };
+
+        for (auto* c : std::initializer_list<Component*> { &inputSelector, &restartButton, &cableLatency, &closeToTray, &startMinimised })
             addAndMakeVisible (c);
 
         resized();
@@ -76,7 +80,9 @@ public:
         inputHeaderY = y;
         y += 26;
         inputSelector.setBounds (x, y, w, 380);
-        y += 380 + 22;
+        y += 380 + 8;
+        restartButton.setBounds (x + 12, y, 140, 30);
+        y += 30 + 22;
 
         latencyHeaderY = y;
         y += 28;
@@ -98,6 +104,7 @@ private:
     AudioEngine& engine;
     AudioDeviceSelectorComponent inputSelector;
     ComboBox cableLatency;
+    TextButton restartButton;
     ToggleButton closeToTray { "Keep running in the tray when the window is closed" };
     ToggleButton startMinimised { "Start hidden in the tray" };
     int inputHeaderY = 0, latencyHeaderY = 0, behaviourHeaderY = 0, requiredHeight = 600;

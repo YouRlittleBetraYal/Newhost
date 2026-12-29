@@ -43,6 +43,50 @@ namespace
         return mode == 0 ? 1.25 : mode == 1 ? 1.5 : 2.5;
     }
 
+    /** dst = src * gain, ramping linearly from `from` to `to` over the block to avoid clicks. */
+    void rampGain (float* dst, const float* src, int n, float from, float to) noexcept
+    {
+        if (from == to)
+        {
+            if (to == 1.0f)
+            {
+                if (dst != src)
+                    FloatVectorOperations::copy (dst, src, n);
+            }
+            else
+            {
+                FloatVectorOperations::copyWithMultiply (dst, src, to, n);
+            }
+
+            return;
+        }
+
+        const auto step = (to - from) / (float) n;
+        auto g = from;
+
+        for (int i = 0; i < n; ++i)
+        {
+            dst[i] = src[i] * g;
+            g += step;
+        }
+    }
+
+    float peakOfBlock (const float* p, int n) noexcept
+    {
+        if (p == nullptr)
+            return 0.0f;
+
+        const auto range = FloatVectorOperations::findMinAndMax (p, n);
+        return jmax (std::abs (range.getStart()), std::abs (range.getEnd()));
+    }
+
+    constexpr float minGainDb = -60.0f, maxGainDb = 12.0f;
+
+    float dbToGain (float db) noexcept
+    {
+        return db <= minGainDb ? 0.0f : Decibels::decibelsToGain (jmin (db, maxGainDb));
+    }
+
     void updatePeak (std::atomic<float>& peak, float value) noexcept
     {
         auto current = peak.load (std::memory_order_relaxed);
@@ -64,6 +108,7 @@ AudioEngine::AudioEngine (PropertiesFile& s) : settings (s)
     mixBuffer.setSize (1, currentBlockSize);
     silenceBuffer.setSize (1, currentBlockSize);
     silenceBuffer.clear();
+    routeScratch.setSize (2, currentBlockSize);
 
     auto savedDevice = settings.getXmlValue (audioDeviceKey);
     const auto error = deviceManager.initialise (maxChains, ioChannels, savedDevice.get(), true);
@@ -105,10 +150,15 @@ AudioEngine::AudioEngine (PropertiesFile& s) : settings (s)
     deviceManager.addChangeListener (this);
 
     startTimer (60 * 1000); // periodic autosave of plugin parameters
+
+    // If the sound card (or the virtual cable) disappears, keep trying to bring it back.
+    recoveryTimer.callback = [this] { recoverDevices(); };
+    recoveryTimer.startTimer (2000);
 }
 
 AudioEngine::~AudioEngine()
 {
+    recoveryTimer.stopTimer();
     stopTimer();
     saveState();
 
@@ -382,6 +432,264 @@ int AudioEngine::getChainLatencySamples() const
 }
 
 //==============================================================================
+// Input level and mute
+//==============================================================================
+float AudioEngine::getInputGainDb (int chain) const noexcept
+{
+    return isPositiveAndBelow (chain, maxChains) ? strips[chain].gainDb : 0.0f;
+}
+
+void AudioEngine::setInputGainDb (int chain, float db)
+{
+    if (! isPositiveAndBelow (chain, maxChains))
+        return;
+
+    db = jlimit (minGainDb, maxGainDb, db);
+    strips[chain].gainDb = db;
+    strips[chain].gain = dbToGain (db);
+    saveState();
+}
+
+bool AudioEngine::isInputMuted (int chain) const noexcept
+{
+    return isPositiveAndBelow (chain, maxChains) && strips[chain].muted.load();
+}
+
+void AudioEngine::setInputMuted (int chain, bool shouldBeMuted)
+{
+    if (isPositiveAndBelow (chain, maxChains))
+    {
+        strips[chain].muted = shouldBeMuted;
+        saveState();
+    }
+}
+
+//==============================================================================
+// Devices that come and go
+//==============================================================================
+namespace
+{
+    bool deviceIsOpen (AudioDeviceManager& manager)
+    {
+        auto* device = manager.getCurrentAudioDevice();
+        return device != nullptr && device->isOpen();
+    }
+
+    /** Remembers the wanted setup while the device is gone. Returns true if it has to be brought back. */
+    bool needsRecovery (AudioDeviceManager& manager, AudioDeviceManager::AudioDeviceSetup& pending, bool& hasPending)
+    {
+        if (deviceIsOpen (manager))
+        {
+            hasPending = false;
+            return false;
+        }
+
+        const auto setup = manager.getAudioDeviceSetup();
+
+        // A failed attempt may clear the names in the manager, so the setup is kept separately.
+        if (! hasPending && (setup.inputDeviceName.isNotEmpty() || setup.outputDeviceName.isNotEmpty()))
+        {
+            pending = setup;
+            hasPending = true;
+        }
+
+        return hasPending;
+    }
+
+    void reopen (AudioDeviceManager& manager, const AudioDeviceManager::AudioDeviceSetup& setup)
+    {
+        manager.closeAudioDevice();
+
+        // A replugged card or a restarted sound server only shows up after the driver list is refreshed.
+        if (auto* type = manager.getCurrentDeviceTypeObject())
+            type->scanForDevices();
+
+        manager.setAudioDeviceSetup (setup, true);
+    }
+}
+
+bool AudioEngine::isWaitingForDevice() const
+{
+    return ! deviceIsOpen (const_cast<AudioDeviceManager&> (deviceManager))
+            && (hasPendingMainSetup || wantsMainDevice());
+}
+
+void AudioEngine::recoverDevices()
+{
+    if (needsRecovery (deviceManager, pendingMainSetup, hasPendingMainSetup))
+        reopen (deviceManager, pendingMainSetup);
+
+    for (auto& r : routes)
+        if (! r->isCard && r->manager != nullptr
+             && needsRecovery (*r->manager, r->pendingSetup, r->hasPendingSetup))
+            reopen (*r->manager, r->pendingSetup);
+}
+
+void AudioEngine::restartAudio()
+{
+    auto setup = deviceManager.getAudioDeviceSetup();
+    deviceManager.closeAudioDevice();
+    deviceManager.setAudioDeviceSetup (setup, true);
+
+    for (auto& r : routes)
+    {
+        if (r->isCard || r->manager == nullptr)
+            continue;
+
+        auto routeSetup = r->manager->getAudioDeviceSetup();
+        r->manager->closeAudioDevice();
+        r->manager->setAudioDeviceSetup (routeSetup, true);
+    }
+
+    sendChangeMessage();
+}
+
+//==============================================================================
+// Presets
+//==============================================================================
+File AudioEngine::getPresetsFolder() const
+{
+    return settings.getFile().getSiblingFile ("Presets");
+}
+
+File AudioEngine::getPresetFile (const String& name) const
+{
+    return getPresetsFolder().getChildFile (File::createLegalFileName (name.trim()) + ".lhpreset");
+}
+
+StringArray AudioEngine::getPresetNames() const
+{
+    StringArray names;
+
+    for (auto& f : getPresetsFolder().findChildFiles (File::findFiles, false, "*.lhpreset"))
+        names.add (f.getFileNameWithoutExtension());
+
+    names.sortNatural();
+    return names;
+}
+
+bool AudioEngine::savePreset (const String& name)
+{
+    if (File::createLegalFileName (name.trim()).isEmpty())
+        return false;
+
+    XmlElement preset ("LIGHTHOST_PRESET");
+    preset.setAttribute ("version", 1);
+    preset.setAttribute ("routingMode", routingMode.load());
+    preset.setAttribute ("masterBypass", masterBypass.load());
+
+    for (int c = 0; c < maxChains; ++c)
+    {
+        if (chains[c].slots.empty())
+            continue;
+
+        auto chain = createChainXml (chains[c], "CHAIN");
+        chain->setAttribute ("index", c);
+        preset.addChildElement (chain.release());
+    }
+
+    auto* inputs = preset.createNewChildElement ("INPUTS");
+
+    for (int c = 0; c < maxChains; ++c)
+    {
+        auto* e = inputs->createNewChildElement ("IN");
+        e->setAttribute ("gainDb", (double) strips[c].gainDb);
+        e->setAttribute ("muted", strips[c].muted.load());
+    }
+
+    preset.addChildElement (createRoutesXml().release());
+
+    const auto file = getPresetFile (name);
+    file.getParentDirectory().createDirectory();
+    return preset.writeTo (file);
+}
+
+bool AudioEngine::loadPreset (const String& name)
+{
+    auto xml = parseXML (getPresetFile (name));
+
+    if (xml == nullptr || ! xml->hasTagName ("LIGHTHOST_PRESET"))
+        return false;
+
+    {
+        const ScopedValueSetter<bool> loading (isLoadingState, true);
+
+        // Out with the old chains (their editor windows are closed first)...
+        for (auto& c : chains)
+        {
+            for (auto& s : c.slots)
+                if (onSlotWillBeRemoved)
+                    onSlotWillBeRemoved (s->uid);
+
+            c.slots.clear();
+        }
+
+        publishChains();
+
+        routingMode = jlimit (0, 1, xml->getIntAttribute ("routingMode", routingMode.load()));
+        masterBypass = xml->getBoolAttribute ("masterBypass", false);
+
+        // ...in with the new ones.
+        for (auto* e : xml->getChildWithTagNameIterator ("CHAIN"))
+        {
+            const auto index = e->getIntAttribute ("index", -1);
+
+            if (isPositiveAndBelow (index, maxChains))
+                loadChain (*e, chains[index]);
+        }
+
+        publishChains();
+
+        for (auto& st : strips)
+        {
+            st.gainDb = 0.0f;
+            st.gain = 1.0f;
+            st.muted = false;
+        }
+
+        if (auto* inputs = xml->getChildByName ("INPUTS"))
+        {
+            int c = 0;
+
+            for (auto* e : inputs->getChildWithTagNameIterator ("IN"))
+            {
+                if (c >= maxChains)
+                    break;
+
+                strips[c].gainDb = jlimit (minGainDb, maxGainDb, (float) e->getDoubleAttribute ("gainDb", 0.0));
+                strips[c].gain = dbToGain (strips[c].gainDb);
+                strips[c].muted = e->getBoolAttribute ("muted", false);
+                ++c;
+            }
+        }
+
+        // Outputs: stop the old ones, start the ones from the preset.
+        auto old = routes;
+        routes.clear();
+        publishRoutes();
+
+        for (auto& r : old)
+            shutdownRoute (*r);
+
+        old.clear();
+
+        if (auto* routesXml = xml->getChildByName ("ROUTES"))
+            addRoutesFromXml (*routesXml);
+
+        publishRoutes();
+    }
+
+    saveState();
+    sendChangeMessage();
+    return true;
+}
+
+void AudioEngine::deletePreset (const String& name)
+{
+    getPresetFile (name).deleteFile();
+}
+
+//==============================================================================
 // Output routes
 //==============================================================================
 std::shared_ptr<OutputRoute> AudioEngine::createRoute (bool isCard, const XmlElement* deviceState)
@@ -571,6 +879,21 @@ void AudioEngine::setRouteEnabled (int routeId, bool shouldBeEnabled)
     }
 }
 
+void AudioEngine::setRouteGainDb (int routeId, float db)
+{
+    if (auto* r = findRoute (routeId))
+    {
+        r->gain = dbToGain (jlimit (minGainDb, maxGainDb, db));
+        saveState();
+    }
+}
+
+float AudioEngine::getRouteGainDb (const OutputRoute& r) noexcept
+{
+    const auto g = r.gain.load();
+    return g <= 0.0f ? minGainDb : jlimit (minGainDb, maxGainDb, Decibels::gainToDecibels (g));
+}
+
 String AudioEngine::getRouteDeviceName (const OutputRoute& route) const
 {
     if (route.isCard)
@@ -599,6 +922,7 @@ std::unique_ptr<XmlElement> AudioEngine::createRoutesXml() const
         e->setAttribute ("enabled", r->enabled.load());
         e->setAttribute ("srcL", r->sourceLeft.load());
         e->setAttribute ("srcR", r->sourceRight.load());
+        e->setAttribute ("gainDb", (double) getRouteGainDb (*r));
 
         if (r->manager != nullptr)
             if (auto state = r->manager->createStateXml())
@@ -608,22 +932,28 @@ std::unique_ptr<XmlElement> AudioEngine::createRoutesXml() const
     return xml;
 }
 
+void AudioEngine::addRoutesFromXml (const XmlElement& xml)
+{
+    for (auto* e : xml.getChildWithTagNameIterator ("ROUTE"))
+    {
+        auto route = createRoute (e->getBoolAttribute ("card"), e->getChildByName ("DEVICESETUP"));
+        route->enabled = e->getBoolAttribute ("enabled", true);
+        route->sourceLeft = e->getIntAttribute ("srcL", 0);
+        route->sourceRight = e->getIntAttribute ("srcR", 1);
+        route->gain = dbToGain ((float) e->getDoubleAttribute ("gainDb", 0.0));
+
+        if (! route->isCard)
+            route->bridge.setActive (route->enabled.load());
+
+        routes.push_back (std::move (route));
+    }
+}
+
 void AudioEngine::loadRoutes()
 {
     if (auto xml = settings.getXmlValue (routesKey))
     {
-        for (auto* e : xml->getChildWithTagNameIterator ("ROUTE"))
-        {
-            auto route = createRoute (e->getBoolAttribute ("card"), e->getChildByName ("DEVICESETUP"));
-            route->enabled = e->getBoolAttribute ("enabled", true);
-            route->sourceLeft = e->getIntAttribute ("srcL", 0);
-            route->sourceRight = e->getIntAttribute ("srcR", 1);
-
-            if (! route->isCard)
-                route->bridge.setActive (route->enabled.load());
-
-            routes.push_back (std::move (route));
-        }
+        addRoutesFromXml (*xml);
     }
     else
     {
@@ -693,6 +1023,12 @@ void AudioEngine::saveState()
     auto routesXml = createRoutesXml();
     settings.setValue (routesKey, routesXml.get());
 
+    for (int c = 0; c < maxChains; ++c)
+    {
+        settings.setValue ("inGainDb" + String (c), (double) strips[c].gainDb);
+        settings.setValue ("inMuted" + String (c), strips[c].muted.load());
+    }
+
     settings.setValue ("masterBypass", masterBypass.load());
     settings.setValue ("routingMode", routingMode.load());
     settings.saveIfNeeded();
@@ -747,6 +1083,13 @@ void AudioEngine::loadState()
 {
     const ScopedValueSetter<bool> loading (isLoadingState, true);
 
+    for (int c = 0; c < maxChains; ++c)
+    {
+        strips[c].gainDb = jlimit (minGainDb, maxGainDb, (float) settings.getDoubleValue ("inGainDb" + String (c), 0.0));
+        strips[c].gain = dbToGain (strips[c].gainDb);
+        strips[c].muted = settings.getBoolValue ("inMuted" + String (c), false);
+    }
+
     masterBypass = settings.getBoolValue ("masterBypass", false);
     routingMode  = jlimit (0, 1, settings.getIntValue ("routingMode", (int) RoutingMode::split));
 
@@ -773,6 +1116,7 @@ void AudioEngine::audioDeviceAboutToStart (AudioIODevice* device)
         mixBuffer.setSize (1, currentBlockSize, false, false, true);
         silenceBuffer.setSize (1, currentBlockSize, false, false, true);
         silenceBuffer.clear();
+        routeScratch.setSize (2, currentBlockSize, false, false, true);
         midiBuffer.ensureSize (256);
 
         for (auto& c : chains)
@@ -809,8 +1153,9 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputs, 
                                                     const AudioIODeviceCallbackContext&)
 {
     const ScopedNoDenormals noDenormals;
-    const auto chunk = jmin (workBuffer.getNumSamples(), resultBuffer.getNumSamples(),
-                             mixBuffer.getNumSamples(), silenceBuffer.getNumSamples());
+    const auto chunk = jmin (jmin (workBuffer.getNumSamples(), resultBuffer.getNumSamples()),
+                             jmin (mixBuffer.getNumSamples(), silenceBuffer.getNumSamples()),
+                             routeScratch.getNumSamples());
 
     for (int offset = 0; offset < numSamples; offset += chunk)
         processChunk (inputs, numInputs, outputs, numOutputs, offset, jmin (chunk, numSamples - offset));
@@ -894,27 +1239,25 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
         return ch < numInputs && inputs[ch] != nullptr ? inputs[ch] + offset : nullptr;
     };
 
-    const auto peakOf = [n] (const float* p) noexcept
+    // Input level / mute of a chain, as a gain ramp over this block.
+    const auto targetGain = [this] (int chain) noexcept
     {
-        if (p == nullptr)
-            return 0.0f;
-
-        const auto range = FloatVectorOperations::findMinAndMax (p, n);
-        return jmax (std::abs (range.getStart()), std::abs (range.getEnd()));
+        return strips[chain].muted.load (std::memory_order_relaxed) ? 0.0f
+                                                                    : strips[chain].gain.load (std::memory_order_relaxed);
     };
 
-    const auto loadWork = [&] (int dest, const float* src)
+    const auto loadWork = [&] (int dest, const float* src, float from, float to)
     {
         if (src != nullptr)
-            workBuffer.copyFrom (dest, 0, src, n);
+            rampGain (workBuffer.getWritePointer (dest), src, n, from, to);
         else
             workBuffer.clear (dest, 0, n);
     };
 
-    const auto copyResult = [&] (int dest, const float* src)
+    const auto copyResult = [&] (int dest, const float* src, float from, float to)
     {
         if (src != nullptr)
-            resultBuffer.copyFrom (dest, 0, src, n);
+            rampGain (resultBuffer.getWritePointer (dest), src, n, from, to);
         else
             resultBuffer.clear (dest, 0, n);
     };
@@ -938,7 +1281,10 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
             for (int c = 0; c < numChannels; ++c)
             {
                 const auto* src = input (c);
-                const auto inPeak = peakOf (src);
+                const auto from = strips[c].lastGain, to = targetGain (c);
+                strips[c].lastGain = to;
+
+                const auto inPeak = peakOfBlock (src, n) * jmax (from, to);
                 updatePeak (inputPeaks[c], inPeak);
 
                 if (((usedMask >> c) & 1u) == 0)
@@ -949,13 +1295,13 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
 
                 if (bypassAll || ! chainHasWork (chains[c].audioSlots))
                 {
-                    copyResult (c, src);                 // nothing to run: the input goes straight through
+                    copyResult (c, src, from, to);       // nothing to run: the input goes straight through
                     updatePeak (outputPeaks[c], inPeak);
                     continue;
                 }
 
-                loadWork (0, src);
-                loadWork (1, src);
+                loadWork (0, src, from, to);
+                loadWork (1, src, from, to);
                 runChain (chains[c].audioSlots, n);
                 foldToResult (c);
                 updatePeak (outputPeaks[c], resultBuffer.getMagnitude (c, 0, n));
@@ -969,7 +1315,10 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
                 const auto paired = b < numChannels;
                 const auto* srcA = input (a);
                 const auto* srcB = paired ? input (b) : srcA;
-                const auto inPeak = jmax (peakOf (srcA), paired ? peakOf (srcB) : 0.0f);
+                const auto from = strips[k].lastGain, to = targetGain (k);
+                strips[k].lastGain = to;
+
+                const auto inPeak = jmax (peakOfBlock (srcA, n), paired ? peakOfBlock (srcB, n) : 0.0f) * jmax (from, to);
                 updatePeak (inputPeaks[k], inPeak);
 
                 const auto pairUsed = (usedMask >> a) & (paired ? 3u : 1u);
@@ -982,16 +1331,16 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
 
                 if (bypassAll || ! chainHasWork (chains[k].audioSlots))
                 {
-                    copyResult (a, srcA);
+                    copyResult (a, srcA, from, to);
                     if (paired)
-                        copyResult (b, srcB);
+                        copyResult (b, srcB, from, to);
 
                     updatePeak (outputPeaks[k], inPeak);
                     continue;
                 }
 
-                loadWork (0, srcA);
-                loadWork (1, srcB);
+                loadWork (0, srcA, from, to);
+                loadWork (1, srcB, from, to);
                 runChain (chains[k].audioSlots, n);
 
                 if (paired)
@@ -1048,18 +1397,38 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
 
         const auto* left  = sourcePointer (route->sourceLeft.load (std::memory_order_relaxed));
         const auto* right = sourcePointer (route->sourceRight.load (std::memory_order_relaxed));
+        const auto from = route->lastGain, to = route->gain.load (std::memory_order_relaxed);
+        route->lastGain = to;
 
         if (route->isCard)
         {
-            if (numOutputs > 0 && outputs[0] != nullptr)
-                FloatVectorOperations::copy (outputs[0] + offset, left, n);
+            float peak = 0.0f;
 
-            if (numOutputs > 1 && outputs[1] != nullptr)
-                FloatVectorOperations::copy (outputs[1] + offset, right, n);
+            for (int side = 0; side < 2; ++side)
+            {
+                if (side < numOutputs && outputs[side] != nullptr)
+                {
+                    auto* dest = outputs[side] + offset;
+                    rampGain (dest, side == 0 ? left : right, n, from, to);
+                    peak = jmax (peak, peakOfBlock (dest, n));
+                }
+            }
+
+            updatePeak (route->peak, peak);
+        }
+        else if (from == 1.0f && to == 1.0f)
+        {
+            updatePeak (route->peak, jmax (peakOfBlock (left, n), peakOfBlock (right, n)));
+            route->bridge.push (left, right, n);
         }
         else
         {
-            route->bridge.push (left, right, n);
+            auto* l = routeScratch.getWritePointer (0);
+            auto* r = routeScratch.getWritePointer (1);
+            rampGain (l, left, n, from, to);
+            rampGain (r, right, n, from, to);
+            updatePeak (route->peak, jmax (peakOfBlock (l, n), peakOfBlock (r, n)));
+            route->bridge.push (l, r, n);
         }
     }
 }
