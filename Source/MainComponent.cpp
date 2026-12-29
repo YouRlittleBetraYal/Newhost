@@ -111,6 +111,7 @@ MainComponent::MainComponent (AudioEngine& e) : engine (e)
     addAndMakeVisible (manageButton);
 
     engine.onSlotWillBeRemoved = [this] (int uid) { editorWindows.close (uid); };
+    engine.hasOpenEditors = [this] { return editorWindows.hasOpenWindows(); };
     engine.addChangeListener (this);
 
     shownMode = engine.getRoutingMode();
@@ -129,6 +130,7 @@ MainComponent::~MainComponent()
     stopTimer();
     engine.removeChangeListener (this);
     engine.onSlotWillBeRemoved = nullptr;
+    engine.hasOpenEditors = nullptr;
     editorWindows.closeAll();
 
     for (auto& d : routeDialogs)

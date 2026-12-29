@@ -27,6 +27,7 @@ public:
     void show (PluginSlot&);
     void close (int uid);
     void closeAll();
+    bool hasOpenWindows() const noexcept    { return ! windows.empty(); }
 
 private:
     std::vector<std::unique_ptr<PluginWindow>> windows;

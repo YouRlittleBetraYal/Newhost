@@ -154,11 +154,19 @@ AudioEngine::AudioEngine (PropertiesFile& s) : settings (s)
     // If the sound card (or the virtual cable) disappears, keep trying to bring it back.
     recoveryTimer.callback = [this] { recoverDevices(); };
     recoveryTimer.startTimer (2000);
+
+    // Diagnostics: measured once a second. LIGHTHOST_STATS=1 (or 2 for per-plugin detail) also prints them.
+    const auto statsEnv = SystemStats::getEnvironmentVariable ("LIGHTHOST_STATS", {});
+    printStats = statsEnv.isNotEmpty();
+    detailedDiagnostics = statsEnv == "2";
+    statsTimer.callback = [this] { updateStats(); };
+    statsTimer.startTimer (1000);
 }
 
 AudioEngine::~AudioEngine()
 {
     recoveryTimer.stopTimer();
+    statsTimer.stopTimer();
     stopTimer();
     saveState();
 
@@ -281,6 +289,7 @@ void AudioEngine::reconfigureAllPlugins()
             p.suspendProcessing (true);
             p.releaseResources();
             applyLayoutAndPrepare (p);
+            s->refreshChannelInfo();
             p.suspendProcessing (false);
         }
     }
@@ -334,6 +343,7 @@ void AudioEngine::addPlugin (const PluginDescription& desc, int chain, std::func
             slot->uid = nextUid++;
             slot->description = desc;
             slot->instance = prepareInstance (std::move (instance));
+            slot->refreshChannelInfo();
 
             chains[chain].slots.push_back (std::move (slot));
             publishChains();
@@ -429,6 +439,107 @@ int AudioEngine::getChainLatencySamples() const
     }
 
     return worst;
+}
+
+//==============================================================================
+// Diagnostics
+//==============================================================================
+namespace
+{
+    /** Average time per reading since the previous call, and resets the maximum. */
+    double takeAverageMs (PerfCounter& c, double ticksPerMs, double* maxMs = nullptr, uint64_t* callsOut = nullptr)
+    {
+        const auto sum = c.sumTicks.load (std::memory_order_relaxed);
+        const auto count = c.count.load (std::memory_order_relaxed);
+        const auto dSum = sum - c.seenSum, dCount = count - c.seenCount;
+        c.seenSum = sum;
+        c.seenCount = count;
+
+        const auto maxTicks = c.maxTicks.exchange (0, std::memory_order_relaxed);
+
+        if (maxMs != nullptr)  *maxMs = (double) maxTicks / ticksPerMs;
+        if (callsOut != nullptr) *callsOut = dCount;
+
+        return dCount > 0 ? (double) dSum / (double) dCount / ticksPerMs : 0.0;
+    }
+}
+
+void AudioEngine::setDetailedDiagnostics (bool shouldMeasure)
+{
+    detailedDiagnostics = shouldMeasure;
+}
+
+void AudioEngine::updateStats()
+{
+    const auto ticksPerMs = (double) Time::getHighResolutionTicksPerSecond() / 1000.0;
+
+    EngineStats st;
+    st.detailed = detailedDiagnostics.load();
+
+    uint64_t calls = 0;
+    st.avgMs = takeAverageMs (callbackPerf, ticksPerMs, &st.maxMs, &calls);
+    st.callbacks = (int) calls;
+
+    const auto overloads = overloadCount.load (std::memory_order_relaxed);
+    st.overloads = (int) (overloads - seenOverloads);
+    seenOverloads = overloads;
+
+    const auto misses = lockMissCount.load (std::memory_order_relaxed);
+    st.lockMisses = (int) (misses - seenLockMisses);
+    seenLockMisses = misses;
+
+    if (currentSampleRate > 0.0 && currentBlockSize > 0)
+    {
+        const auto periodMs = 1000.0 * currentBlockSize / currentSampleRate;
+        st.cpuPercent = 100.0 * st.avgMs / periodMs;
+        st.peakPercent = 100.0 * st.maxMs / periodMs;
+    }
+
+    if (auto* device = deviceManager.getCurrentAudioDevice())
+        st.deviceXruns = device->getXRunCount();
+
+    for (auto& r : routes)
+    {
+        st.bridgeUnderruns += r->bridge.getUnderruns();
+        st.bridgeOverruns  += r->bridge.getOverruns();
+    }
+
+    if (st.detailed)
+    {
+        for (int c = 0; c < getNumActiveChains(); ++c)
+        {
+            EngineStats::Chain chain;
+            chain.index = c;
+            chain.avgMs = takeAverageMs (chains[c].perf, ticksPerMs);
+
+            for (auto& slot : chains[c].slots)
+                chain.plugins.push_back ({ slot->description.name, takeAverageMs (slot->perf, ticksPerMs) });
+
+            st.chains.push_back (std::move (chain));
+        }
+    }
+
+    latestStats = std::move (st);
+
+    if (printStats)
+    {
+        const auto& s = latestStats;
+        std::fprintf (stderr, "STATS callbacks=%d avg=%.1fus max=%.1fus cpu=%.2f%% peak=%.2f%% overloads=%d xruns=%d bridge_under=%d bridge_over=%d lock_misses=%d\n",
+                      s.callbacks, s.avgMs * 1000.0, s.maxMs * 1000.0, s.cpuPercent, s.peakPercent, s.overloads,
+                      s.deviceXruns, s.bridgeUnderruns, s.bridgeOverruns, s.lockMisses);
+
+        for (auto& c : s.chains)
+        {
+            double pluginSum = 0.0;
+            for (auto& p : c.plugins)
+                pluginSum += p.avgMs;
+
+            std::fprintf (stderr, "  chain %d: total=%.1fus plugins=%.1fus (%d plugins)\n", c.index,
+                          c.avgMs * 1000.0, pluginSum * 1000.0, (int) c.plugins.size());
+        }
+
+        std::fflush (stderr);
+    }
 }
 
 //==============================================================================
@@ -1068,6 +1179,7 @@ void AudioEngine::loadChain (const XmlElement& xml, Chain& chain)
                 instance->setStateInformation (state.getData(), (int) state.getSize());
 
             slot->instance = prepareInstance (std::move (instance));
+            slot->refreshChannelInfo();
         }
         else
         {
@@ -1105,6 +1217,7 @@ void AudioEngine::audioDeviceAboutToStart (AudioIODevice* device)
 {
     currentSampleRate = device->getCurrentSampleRate();
     currentBlockSize  = jmax (1, device->getCurrentBufferSizeSamples());
+    ticksPerSample = (double) Time::getHighResolutionTicksPerSecond() / jmax (1.0, currentSampleRate);
 
     const auto activeInputs = jmax (1, device->getActiveInputChannels().countNumberOfSetBits());
     const auto inputsChanged = numInputChannels.exchange (activeInputs) != activeInputs;
@@ -1122,7 +1235,10 @@ void AudioEngine::audioDeviceAboutToStart (AudioIODevice* device)
         for (auto& c : chains)
             for (auto& s : c.audioSlots)
                 if (s->isLoaded())
+                {
                     applyLayoutAndPrepare (*s->instance);
+                    s->refreshChannelInfo();
+                }
     }
 
     {
@@ -1152,6 +1268,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputs, 
                                                     float* const* outputs, int numOutputs, int numSamples,
                                                     const AudioIODeviceCallbackContext&)
 {
+    const auto startTicks = Time::getHighResolutionTicks();
     const ScopedNoDenormals noDenormals;
     const auto chunk = jmin (jmin (workBuffer.getNumSamples(), resultBuffer.getNumSamples()),
                              jmin (mixBuffer.getNumSamples(), silenceBuffer.getNumSamples()),
@@ -1159,6 +1276,12 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputs, 
 
     for (int offset = 0; offset < numSamples; offset += chunk)
         processChunk (inputs, numInputs, outputs, numOutputs, offset, jmin (chunk, numSamples - offset));
+
+    const auto elapsed = (uint64_t) (Time::getHighResolutionTicks() - startTicks);
+    callbackPerf.add (elapsed);
+
+    if ((double) elapsed > 0.8 * ticksPerSample * numSamples)
+        overloadCount.store (overloadCount.load (std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
 bool AudioEngine::chainHasWork (const std::vector<std::shared_ptr<PluginSlot>>& slotsToCheck) noexcept
@@ -1170,18 +1293,28 @@ bool AudioEngine::chainHasWork (const std::vector<std::shared_ptr<PluginSlot>>& 
     return false;
 }
 
-void AudioEngine::runChain (const std::vector<std::shared_ptr<PluginSlot>>& slotsToRun, int n) noexcept
+bool AudioEngine::runChain (const std::vector<std::shared_ptr<PluginSlot>>& slotsToRun, int n, bool mirrored) noexcept
 {
+    const auto detailed = detailedDiagnostics.load (std::memory_order_relaxed);
+
     for (auto& slot : slotsToRun)
     {
         if (! slot->isLoaded() || slot->bypassed.load (std::memory_order_relaxed))
             continue;
 
-        auto& plugin = *slot->instance;
-        const auto pluginChannels = jmax (plugin.getTotalNumInputChannels(), plugin.getTotalNumOutputChannels());
+        const auto pluginChannels = slot->cachedChannels.load (std::memory_order_relaxed);
 
         if (pluginChannels == 0 || pluginChannels > maxChannels)
             continue;
+
+        auto& plugin = *slot->instance;
+
+        // A mono signal only lives in channel 0; channel 1 is filled in when a plugin needs to see it.
+        if (mirrored && pluginChannels > 1)
+        {
+            workBuffer.copyFrom (1, 0, workBuffer, 0, 0, n);
+            mirrored = false;
+        }
 
         // Side-chain / extra channels get silence.
         for (int ch = ioChannels; ch < pluginChannels; ++ch)
@@ -1189,6 +1322,8 @@ void AudioEngine::runChain (const std::vector<std::shared_ptr<PluginSlot>>& slot
 
         AudioBuffer<float> view (workBuffer.getArrayOfWritePointers(), pluginChannels, n);
         midiBuffer.clear();
+
+        const auto pluginStart = detailed ? Time::getHighResolutionTicks() : 0;
 
         {
             const ScopedLock pluginLock (plugin.getCallbackLock());
@@ -1199,10 +1334,15 @@ void AudioEngine::runChain (const std::vector<std::shared_ptr<PluginSlot>>& slot
             plugin.processBlock (view, midiBuffer);
         }
 
-        // Mono plugin: mirror its output so channel 1 stays valid for what comes next.
-        if (plugin.getMainBusNumOutputChannels() == 1)
-            workBuffer.copyFrom (1, 0, workBuffer, 0, 0, n);
+        if (detailed)
+            slot->perf.add ((uint64_t) (Time::getHighResolutionTicks() - pluginStart));
+
+        // A mono plugin leaves a mono signal: channel 1 now equals channel 0.
+        if (slot->cachedMonoOut.load (std::memory_order_relaxed))
+            mirrored = true;
     }
+
+    return mirrored;
 }
 
 void AudioEngine::processChunk (const float* const* inputs, int numInputs, float* const* outputs,
@@ -1212,9 +1352,22 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
     const auto numChannels = jlimit (1, maxChains, getNumInputChannels());
     const auto split = getRoutingMode() == RoutingMode::split;
 
+    for (int ch = 0; ch < numOutputs; ++ch)
+        if (outputs[ch] != nullptr)
+            FloatVectorOperations::clear (outputs[ch] + offset, n);
+
     // Lock order is always routes -> chains. Both locks are held for the whole chunk, so the audio
-    // thread takes each of them once per block instead of once per chain.
-    const SpinLock::ScopedLockType routesGuard (routeLock);
+    // thread takes each of them once per block instead of once per chain. The message thread only
+    // holds them for a pointer swap, but if it is descheduled right then, waiting here could stall the
+    // audio thread for a long time (priority inversion). So the audio thread never waits: in that very
+    // rare case the block is skipped (silence) and counted in the diagnostics.
+    const SpinLock::ScopedTryLockType routesGuard (routeLock);
+
+    if (! routesGuard.isLocked())
+    {
+        lockMissCount.store (lockMissCount.load (std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        return;
+    }
 
     // Which inputs does anything listen to? Chains nobody listens to are not processed at all.
     uint32_t usedMask = 0;
@@ -1262,11 +1415,32 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
             resultBuffer.clear (dest, 0, n);
     };
 
-    const auto foldToResult = [&] (int dest)
+    const auto detailed = detailedDiagnostics.load (std::memory_order_relaxed);
+
+    const auto runTimed = [&] (int chainIndex, bool mirrored) -> bool
+    {
+        if (! detailed)
+            return runChain (chains[chainIndex].audioSlots, n, mirrored);
+
+        const auto t0 = Time::getHighResolutionTicks();
+        const auto result = runChain (chains[chainIndex].audioSlots, n, mirrored);
+        chains[chainIndex].perf.add ((uint64_t) (Time::getHighResolutionTicks() - t0));
+        return result;
+    };
+
+    // Mono result of a chain: (left + right) / 2, which is just channel 0 while the signal is still mono.
+    const auto foldToResult = [&] (int dest, bool mirrored)
     {
         const auto* l = workBuffer.getReadPointer (0);
-        const auto* r = workBuffer.getReadPointer (1);
         auto* out = resultBuffer.getWritePointer (dest);
+
+        if (mirrored)
+        {
+            FloatVectorOperations::copy (out, l, n);
+            return;
+        }
+
+        const auto* r = workBuffer.getReadPointer (1);
 
         for (int i = 0; i < n; ++i)
             out[i] = 0.5f * (l[i] + r[i]);
@@ -1274,7 +1448,13 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
 
     // 1. Every input (or stereo pair) through its own chain -> resultBuffer, one channel per input.
     {
-        const SpinLock::ScopedLockType chainsGuard (chainLock);
+        const SpinLock::ScopedTryLockType chainsGuard (chainLock);
+
+        if (! chainsGuard.isLocked())
+        {
+            lockMissCount.store (lockMissCount.load (std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            return;
+        }
 
         if (split)
         {
@@ -1300,10 +1480,9 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
                     continue;
                 }
 
-                loadWork (0, src, from, to);
-                loadWork (1, src, from, to);
-                runChain (chains[c].audioSlots, n);
-                foldToResult (c);
+                loadWork (0, src, from, to);                              // channel 1 is a copy of it, made lazily
+                const auto mirrored = runTimed (c, true);
+                foldToResult (c, mirrored);
                 updatePeak (outputPeaks[c], resultBuffer.getMagnitude (c, 0, n));
             }
         }
@@ -1341,17 +1520,17 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
 
                 loadWork (0, srcA, from, to);
                 loadWork (1, srcB, from, to);
-                runChain (chains[k].audioSlots, n);
+                const auto mirrored = runTimed (k, false);
 
                 if (paired)
                 {
                     resultBuffer.copyFrom (a, 0, workBuffer, 0, 0, n);
-                    resultBuffer.copyFrom (b, 0, workBuffer, 1, 0, n);
+                    resultBuffer.copyFrom (b, 0, workBuffer, mirrored ? 0 : 1, 0, n);
                     updatePeak (outputPeaks[k], jmax (resultBuffer.getMagnitude (a, 0, n), resultBuffer.getMagnitude (b, 0, n)));
                 }
                 else
                 {
-                    foldToResult (a);
+                    foldToResult (a, mirrored);
                     updatePeak (outputPeaks[k], resultBuffer.getMagnitude (a, 0, n));
                 }
             }
@@ -1359,10 +1538,6 @@ void AudioEngine::processChunk (const float* const* inputs, int numInputs, float
     }
 
     // 2. Results -> every output route.
-    for (int ch = 0; ch < numOutputs; ++ch)
-        if (outputs[ch] != nullptr)
-            FloatVectorOperations::clear (outputs[ch] + offset, n);
-
     bool mixReady = false;
 
     const auto sourcePointer = [&] (int source) -> const float*
@@ -1459,5 +1634,14 @@ void AudioEngine::changeListenerCallback (ChangeBroadcaster* source)
 
 void AudioEngine::timerCallback()
 {
-    saveState();
+    // Collecting the state of every plugin can briefly hold up a plugin's own audio processing.
+    // Plugin settings only change while an editor is open, so save every minute in that case and
+    // otherwise rarely (the state is also saved on every structural change and on exit).
+    ++autosaveTicks;
+
+    if ((hasOpenEditors && hasOpenEditors()) || autosaveTicks >= 10)
+    {
+        autosaveTicks = 0;
+        saveState();
+    }
 }

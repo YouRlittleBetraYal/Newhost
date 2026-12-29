@@ -3,6 +3,39 @@
 #include <JuceHeader.h>
 #include "OutputBridge.h"
 
+/** Timing statistics written by the audio thread (single writer, relaxed atomics, no locks) and
+    read by the message thread. */
+struct PerfCounter
+{
+    std::atomic<uint64_t> sumTicks { 0 }, count { 0 }, maxTicks { 0 };
+    uint64_t seenSum = 0, seenCount = 0;          // reader side: totals at the previous reading
+
+    void add (uint64_t ticks) noexcept
+    {
+        sumTicks.store (sumTicks.load (std::memory_order_relaxed) + ticks, std::memory_order_relaxed);
+        count.store (count.load (std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+
+        if (ticks > maxTicks.load (std::memory_order_relaxed))
+            maxTicks.store (ticks, std::memory_order_relaxed);
+    }
+};
+
+/** What the diagnostics measured during the last second. All times are per audio callback. */
+struct EngineStats
+{
+    struct Plugin { juce::String name; double avgMs = 0.0; };
+    struct Chain  { int index = 0; double avgMs = 0.0; std::vector<Plugin> plugins; };
+
+    double avgMs = 0.0, maxMs = 0.0;       // time spent in the audio callback
+    double cpuPercent = 0.0, peakPercent = 0.0;
+    int callbacks = 0, overloads = 0;      // overloads: callbacks that used more than 80 % of their time
+    int deviceXruns = -1;                  // reported by the driver, -1 if it does not say
+    int bridgeUnderruns = 0, bridgeOverruns = 0;
+    int lockMisses = 0;                    // blocks that were skipped because the message thread held a lock
+    bool detailed = false;
+    std::vector<Chain> chains;             // only filled when detailed measurements are on
+};
+
 /** One entry of an effect chain.
 
     If the plugin could not be loaded (e.g. it was uninstalled), `instance` is null,
@@ -16,8 +49,24 @@ struct PluginSlot
     juce::MemoryBlock pendingState;      // state of a plugin that failed to load
     std::atomic<bool> bypassed { false };
     juce::String loadError;
+    PerfCounter perf;                    // time spent in this plugin (detailed diagnostics only)
+
+    // Channel layout as the audio thread needs it, cached so that processing does not have to ask the
+    // plugin (virtual calls that walk the bus list) for it on every block. Written only while the plugin
+    // is suspended or not yet published, see AudioEngine::reconfigureAllPlugins().
+    std::atomic<int> cachedChannels { 0 };
+    std::atomic<bool> cachedMonoOut { false };
 
     bool isLoaded() const noexcept { return instance != nullptr; }
+
+    void refreshChannelInfo() noexcept
+    {
+        if (instance == nullptr)
+            return;
+
+        cachedChannels = juce::jmax (instance->getTotalNumInputChannels(), instance->getTotalNumOutputChannels());
+        cachedMonoOut = instance->getMainBusNumOutputChannels() == 1;
+    }
 };
 
 /** How the inputs of the audio interface are turned into chains. */
@@ -139,6 +188,9 @@ public:
     /** Estimated delay from the input to this output in milliseconds (0 if not known). */
     double getRouteLatencyMs (const OutputRoute&) const;
 
+    /** Lets the engine ask whether any plugin editor is open (parameters can only change then). */
+    std::function<bool()> hasOpenEditors;
+
     /** Called just before a slot's plugin instance is destroyed, so editors can be closed. */
     std::function<void (int uid)> onSlotWillBeRemoved;
 
@@ -168,6 +220,15 @@ public:
     int getChainLatencySamples() const;
 
     //==============================================================================
+    // Diagnostics
+    /** Measures every chain and plugin separately. Costs two clock reads per plugin and block. */
+    void setDetailedDiagnostics (bool);
+    bool isDetailedDiagnostics() const noexcept                     { return detailedDiagnostics.load(); }
+
+    /** Result of the last one-second measurement (updated by a timer). */
+    const EngineStats& getLatestStats() const noexcept              { return latestStats; }
+
+    //==============================================================================
     void saveState();
     void saveAudioDeviceState();
 
@@ -176,6 +237,7 @@ private:
     {
         std::vector<std::shared_ptr<PluginSlot>> slots;        // message-thread view (owns the slots)
         std::vector<std::shared_ptr<PluginSlot>> audioSlots;   // audio-thread view, swapped under the lock
+        PerfCounter perf;
     };
 
     void preferSmallBuffer();
@@ -185,6 +247,7 @@ private:
     void loadRoutes();
     void addRoutesFromXml (const juce::XmlElement&);
     void recoverDevices();
+    void updateStats();
     bool wantsMainDevice() const
     {
         const auto setup = deviceManager.getAudioDeviceSetup();
@@ -214,8 +277,10 @@ private:
     /** True if the chain contains at least one loaded plugin that is not bypassed. Audio thread only. */
     static bool chainHasWork (const std::vector<std::shared_ptr<PluginSlot>>&) noexcept;
 
-    /** Runs the work buffer (channels 0 and 1) through one chain. Audio thread only, chainLock held. */
-    void runChain (const std::vector<std::shared_ptr<PluginSlot>>&, int numSamples) noexcept;
+    /** Runs the work buffer (channels 0 and 1) through one chain. Audio thread only, chainLock held.
+        `ch1MirrorsCh0` says that channel 1 is not stored but equals channel 0 (a mono signal); the return
+        value says the same about the buffer after the chain. */
+    bool runChain (const std::vector<std::shared_ptr<PluginSlot>>&, int numSamples, bool ch1MirrorsCh0) noexcept;
 
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void timerCallback() override;
@@ -264,7 +329,18 @@ private:
     int currentBlockSize = 512;
     int nextUid = 1;
     int nextRouteId = 1;
+    int autosaveTicks = 0;
     int cableLatencyMode = 1;
+
+    PerfCounter callbackPerf;
+    std::atomic<uint64_t> overloadCount { 0 }, lockMissCount { 0 };
+    uint64_t seenLockMisses = 0;
+    std::atomic<bool> detailedDiagnostics { false };
+    double ticksPerSample = 0.0;             // audio clock ticks per sample, set when the device starts
+    EngineStats latestStats;
+    uint64_t seenOverloads = 0;
+    bool printStats = false;
+    RecoveryTimer statsTimer;
     juce::AudioDeviceManager::AudioDeviceSetup pendingMainSetup;
     bool hasPendingMainSetup = false;
     bool isLoadingState = false;
