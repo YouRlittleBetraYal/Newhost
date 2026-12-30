@@ -153,25 +153,7 @@ build-windows.bat
 
 ## Структура коду
 
-| Файл | Що робить |
-|---|---|
-| `Source/EngineTypes.h` | Структури рушія (слот плагіна, вихід, статистика) і функції рівнів у дБ |
-| `Source/AudioEngine.h` | Клас рушія: публічний API |
-| `Source/AudioEngine.cpp` | Створення, аудіопристрої, відновлення пристроїв, таймери, діагностика |
-| `Source/EngineChains.cpp` | Плагіни та ланцюжки, вхідні смуги (gain/mute), затримка |
-| `Source/EngineRoutes.cpp` | Виходи (virtual cable / звукова карта) |
-| `Source/EngineState.cpp` | Збереження стану, пресети, XML ланцюжків і виходів |
-| `Source/EngineProcess.cpp` | Аудіо-колбек і обробка сигналу (реальний час) |
-| `Source/ChainView.*` | Колонки з ланцюжками плагінів і індикаторами рівня |
-| `Source/OutputsView.*` | Список виходів (virtual cable, звукова карта) |
-| `Source/SettingsView.*` | Налаштування та вікно бібліотеки плагінів |
-| `Source/OutputBridge.h` | Міст до другого пристрою виводу (virtual cable) із підстроюванням частоти |
-| `Source/MainComponent.*` | Головне вікно: меню, діалоги, пресети |
-| `Source/LevelMeter.*` | Індикатор рівня та форматування дБ |
-| `Source/PluginWindow.*` | Вікна редакторів плагінів |
-| `Source/Theme.*` | Тема оформлення, іконки, шрифти |
-| `Source/Main.cpp` | Застосунок, вікно, трей |
-| `.github/workflows/build.yml` | Автоматична збірка для Windows і Linux на GitHub Actions |
+Карта файлів, зв'язки підсистем і правила внесення змін: [`CLAUDE.md`](CLAUDE.md) та [`docs/`](docs/ARCHITECTURE.md) (`ARCHITECTURE.md`, `AUDIO_ENGINE.md`, `PLUGIN_SYSTEM.md`).
 
 ## Ліцензії
 
