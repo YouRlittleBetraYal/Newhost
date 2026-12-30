@@ -155,12 +155,19 @@ build-windows.bat
 
 | Файл | Що робить |
 |---|---|
-| `Source/AudioEngine.*` | Аудіопристрій, ланцюжки плагінів (стерео або два моно), збереження і завантаження стану |
+| `Source/EngineTypes.h` | Структури рушія (слот плагіна, вихід, статистика) і функції рівнів у дБ |
+| `Source/AudioEngine.h` | Клас рушія: публічний API |
+| `Source/AudioEngine.cpp` | Створення, аудіопристрої, відновлення пристроїв, таймери, діагностика |
+| `Source/EngineChains.cpp` | Плагіни та ланцюжки, вхідні смуги (gain/mute), затримка |
+| `Source/EngineRoutes.cpp` | Виходи (virtual cable / звукова карта) |
+| `Source/EngineState.cpp` | Збереження стану, пресети, XML ланцюжків і виходів |
+| `Source/EngineProcess.cpp` | Аудіо-колбек і обробка сигналу (реальний час) |
 | `Source/ChainView.*` | Колонки з ланцюжками плагінів і індикаторами рівня |
 | `Source/OutputsView.*` | Список виходів (virtual cable, звукова карта) |
 | `Source/SettingsView.*` | Налаштування та вікно бібліотеки плагінів |
 | `Source/OutputBridge.h` | Міст до другого пристрою виводу (virtual cable) із підстроюванням частоти |
-| `Source/MainComponent.*` | Головне вікно: картки, рівнеміри, меню, налаштування |
+| `Source/MainComponent.*` | Головне вікно: меню, діалоги, пресети |
+| `Source/LevelMeter.*` | Індикатор рівня та форматування дБ |
 | `Source/PluginWindow.*` | Вікна редакторів плагінів |
 | `Source/Theme.*` | Тема оформлення, іконки, шрифти |
 | `Source/Main.cpp` | Застосунок, вікно, трей |
