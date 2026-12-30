@@ -7,7 +7,6 @@ namespace
     constexpr auto pluginListKey   = "pluginList";
     constexpr auto audioDeviceKey  = "audioDeviceState";
     constexpr auto routesKey       = "outputRoutes";
-    constexpr int ioChannels       = 2;
 
     String chainKeyFor (int index)
     {
@@ -78,13 +77,6 @@ namespace
 
         const auto range = FloatVectorOperations::findMinAndMax (p, n);
         return jmax (std::abs (range.getStart()), std::abs (range.getEnd()));
-    }
-
-    constexpr float minGainDb = -60.0f, maxGainDb = 12.0f;
-
-    float dbToGain (float db) noexcept
-    {
-        return db <= minGainDb ? 0.0f : Decibels::decibelsToGain (jmin (db, maxGainDb));
     }
 
     void updatePeak (std::atomic<float>& peak, float value) noexcept

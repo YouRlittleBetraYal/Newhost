@@ -1,7 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
-#include "AudioEngine.h"
+#include "EngineTypes.h"
 
 /** Floating window that hosts a plugin's editor (or a generic one if the plugin has none). */
 class PluginWindow : public juce::DocumentWindow
