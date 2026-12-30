@@ -53,6 +53,10 @@ juce_generate_juce_header(LightHost)
 target_sources(LightHost PRIVATE
     Source/Main.cpp
     Source/AudioEngine.cpp
+    Source/EngineChains.cpp
+    Source/EngineRoutes.cpp
+    Source/EngineState.cpp
+    Source/EngineProcess.cpp
     Source/MainComponent.cpp
     Source/LevelMeter.cpp
     Source/ChainView.cpp
