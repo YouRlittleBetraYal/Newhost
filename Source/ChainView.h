@@ -1,7 +1,9 @@
 #pragma once
 
-#include "MainComponent.h"
+#include "AudioEngine.h"
+#include "LevelMeter.h"
 
+class MainComponent;
 class ChainList;
 
 /** One column: the plugin chain of an input (or of a pair of inputs) with its level meters. */

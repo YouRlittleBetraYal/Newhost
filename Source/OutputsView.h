@@ -1,7 +1,8 @@
 #pragma once
 
-#include "MainComponent.h"
+#include <JuceHeader.h>
 
+class MainComponent;
 class OutputRow;
 
 /** The list of outputs at the bottom of the window, with the "+ Add output" button. */

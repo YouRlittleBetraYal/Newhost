@@ -11,23 +11,6 @@ class ColumnsHolder;
 class OutputsPanel;
 
 //==============================================================================
-class LevelMeter : public juce::Component
-{
-public:
-    LevelMeter() = default;
-    explicit LevelMeter (juce::String labelText) : label (std::move (labelText)) {}
-    void setLabel (juce::String newLabel) { label = std::move (newLabel); repaint(); }
-
-    void pushPeak (float linearPeak);
-    void paint (juce::Graphics&) override;
-
-private:
-    juce::String label;
-    float levelDb = -100.0f, holdDb = -100.0f;
-    int holdFrames = 0;
-};
-
-//==============================================================================
 class MainComponent : public juce::Component,
                       public juce::DragAndDropContainer,
                       private juce::ChangeListener,

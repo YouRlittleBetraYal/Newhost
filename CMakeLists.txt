@@ -54,6 +54,7 @@ target_sources(LightHost PRIVATE
     Source/Main.cpp
     Source/AudioEngine.cpp
     Source/MainComponent.cpp
+    Source/LevelMeter.cpp
     Source/ChainView.cpp
     Source/OutputsView.cpp
     Source/SettingsView.cpp

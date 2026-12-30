@@ -1,4 +1,6 @@
 #include "OutputsView.h"
+#include "LevelMeter.h"
+#include "MainComponent.h"
 
 using namespace juce;
 namespace C = Theme::Colours;
@@ -138,7 +140,7 @@ public:
         g.drawText ("Volume", volumeText, Justification::centredLeft);
 
         const auto vol = (float) volumeSlider.getValue();
-        g.drawText (vol <= -60.0f ? String ("-inf") : String (vol, 1) + " dB", volumeLabel, Justification::centredRight);
+        g.drawText (formatDb (vol), volumeLabel, Justification::centredRight);
 
         // Level of what is actually sent out
         auto track = meterArea.toFloat().withSizeKeepingCentre ((float) meterArea.getWidth(), 4.0f);

@@ -1,4 +1,5 @@
 #include "ChainView.h"
+#include "MainComponent.h"
 
 using namespace juce;
 namespace C = Theme::Colours;
@@ -391,7 +392,7 @@ void ChainColumn::paint (Graphics& g)
     const auto db = (float) gainSlider.getValue();
     g.setColour (C::textDim);
     g.setFont (Theme::font (11.5f));
-    g.drawText (db <= -60.0f ? String ("-inf") : String (db, 1) + " dB", gainLabelArea, Justification::centredRight);
+    g.drawText (formatDb (db), gainLabelArea, Justification::centredRight);
     g.setColour (C::border);
     g.drawRoundedRectangle (meterPanel.toFloat().reduced (0.5f), Theme::radius, 1.0f);
 }
