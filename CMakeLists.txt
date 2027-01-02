@@ -130,3 +130,13 @@ target_link_libraries(LightHost
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags)
+
+# ---------------------------------------------------------------------------
+# Tests (optional): test plugins, tools and the registered ctest tests, see tests/README.md
+# ---------------------------------------------------------------------------
+option(LIGHTHOST_BUILD_TESTS "Build the tests (Linux: they also need jackd, Xvfb and python3 with numpy and JACK-Client)" OFF)
+
+if(LIGHTHOST_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

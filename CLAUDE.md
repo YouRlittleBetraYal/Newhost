@@ -22,6 +22,7 @@ build-linux.sh        збірка на Linux (apt + Ninja), build-windows.bat �
 Source/               весь код програми
 Resources/            іконка, шрифт Inter (вбудовується через juce_add_binary_data)
 docs/                 документація і скріншот
+tests/                автоматичні тести, тестові плагіни, бенчмарк (див. tests/README.md)
 build/                результат збірки (у .gitignore, не читати)
 ```
 
@@ -109,15 +110,15 @@ build/                результат збірки (у .gitignore, не чи�
 - Структуру `Source/` лишай плоскою (`target_include_directories (... Source)`).
 - Нові `JUCE_*` визначення додавай у `target_compile_definitions`. Новий модуль JUCE у `target_link_libraries` (зараз: `juce_audio_utils`, `juce_audio_processors`, `juce_audio_devices`, `juce_gui_extra`).
 - Параметри збірки: `LIGHTHOST_JUCE_DIR`, `LIGHTHOST_VST2_SDK`, `LIGHTHOST_ASIO_SDK`. Версія JUCE закріплена (`GIT_TAG 8.0.10`).
-- Зміна має збиратися і на Linux (`build-linux.sh`), і на Windows (CI). Кожен коміт у `main` запускає обидві збірки.
+- Тести вмикає `-DLIGHTHOST_BUILD_TESTS=ON` (`tests/CMakeLists.txt`). Новий тестовий `.cpp` додавай там, Python-тести називай `tests/test_*.py`: `unittest discover` підхопить їх сам.
+- Зміна має збиратися і на Linux (`build-linux.sh`), і на Windows (CI). Кожен коміт у `main` запускає збірку на обох системах і тести на Linux.
 
 ## Перевірка змін
 
 1. Збірка: `./build-linux.sh` (`SKIP_DEPS=1`, якщо залежності вже стоять; для паралелізму на слабкій машині краще `cmake --build build -j2`, інакше можливе OOM). Результат: `build/LightHost_artefacts/Release/LightHost`.
 2. Після пушу перевір CI: `gh run list -R YouRlittleBetraYal/Newhost --limit 1`. Потрібні обидві роботи (`windows`, `linux`) зі статусом success.
-3. Автоматичних тестів у репозиторії **немає**. Перевірка ручна:
-   - **звук і маршрутизація:** запусти програму під Xvfb з `jackd -d dummy`, подай тони на входи, порівняй амплітуди на виходах до і після зміни;
-   - **збереження:** запусти, зміни стан, закрий, порівняй `~/.config/LightHost/Light Host.settings`;
-   - **інтерфейс:** знімок екрана під Xvfb (`import -window root`).
-4. Продуктивність: `LIGHTHOST_STATS=1` друкує раз на секунду `avg`, `max`, `cpu`, `overloads`, `xruns`, `bridge_under`, `bridge_over`, `lock_misses`. `LIGHTHOST_STATS=2` додає час кожного ланцюжка й плагіна. Порівнюй збірки по черзі (A-B-A-B): шум близько ±10 %, а ядро пісочниці не реалтаймове, тому `max` і xrun'и там ненадійні.
+3. Тести (Linux, без звукової карти, деталі в `tests/README.md`): `cmake -S . -B build -G Ninja -DLIGHTHOST_BUILD_TESTS=ON && cmake --build build --target LHTests && ctest --test-dir build --output-on-failure`. Потрібні `jackd2`, `xvfb`, `python3-numpy`, `python3-jack-client`. Вони покривають маршрутизацію й ланцюжки плагінів, збереження стану, відновлення пристрою, діагностику й міст до virtual cable. Не покриті інтерфейс, пресети, Windows, ASIO, реальні пристрої: їх перевіряй вручну (знімок екрана під Xvfb: `import -window root`).
+   - **Зміна обробки сигналу чи маршрутизації:** додай або онови випадок у `tests/test_routing.py`. Очікування виводь із задуму, а не з виводу програми.
+   - **Зміна формату налаштувань:** `tests/test_persistence.py` і `write_settings` у `tests/harness/lhtest.py` мають описувати той самий формат.
+4. Продуктивність: `python3 tests/perf/bench.py ab СТАРА НОВА` порівнює дві збірки по черзі. `LIGHTHOST_STATS=1` друкує раз на секунду `avg`, `max`, `cpu`, `overloads`, `xruns`, `bridge_under`, `bridge_over`, `lock_misses`. `LIGHTHOST_STATS=2` додає час кожного ланцюжка й плагіна. Порівнюй збірки по черзі (A-B-A-B): шум близько ±10 %, а ядро пісочниці не реалтаймове, тому `max` і xrun'и там ненадійні.
 5. Windows, ASIO і реальні пристрої локально перевірити не можна: лише збірка в CI.
